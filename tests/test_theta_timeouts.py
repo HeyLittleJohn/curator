@@ -7,11 +7,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Sequence
+import math
+import time
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import date
-from typing import cast
+from typing import Any, cast
 
 import aiohttp
+import aiohttp.web as web
 import pytest
 from pydantic import ValidationError
 
@@ -256,6 +259,13 @@ def test_timeout_settings_and_client_wiring(monkeypatch: pytest.MonkeyPatch) -> 
         Settings(_env_file=None, api_connect_timeout=-1)
     with pytest.raises(ValidationError):
         Settings(_env_file=None, api_timeout=0)
+    for value in (math.inf, math.nan):
+        with pytest.raises(ValidationError):
+            Settings(_env_file=None, api_read_timeout=value)
+        with pytest.raises(ValidationError):
+            Settings(_env_file=None, api_connect_timeout=value)
+        with pytest.raises(ValidationError):
+            Settings(_env_file=None, api_timeout=value)
 
     async def _timeouts() -> tuple[object, object, object, object]:
         settings = Settings(_env_file=None, api_connect_timeout=4, api_read_timeout=99)
@@ -294,6 +304,8 @@ def test_read_timeout_backs_off_then_fails_with_reason_timeout(caplog: pytest.Lo
     message = failed[0]
     assert "root=SPXW" in message
     assert "date=2023-02-07" in message
+    assert "dataset=ohlc" in message
+    assert "expiration=2023-02-10" in message
     assert "endpoint=option/history/ohlc" in message
     assert "reason=timeout" in message
 
@@ -320,6 +332,8 @@ def test_http_status_is_the_failure_reason(caplog: pytest.LogCaptureFixture) -> 
     message = caplog.records[-1].message
     assert "root=SPXW" in message
     assert "date=2023-02-07" in message
+    assert "dataset=ohlc" in message
+    assert "expiration=2023-02-10" in message
     assert "endpoint=option/history/ohlc" in message
     assert "reason=http_500" in message
     assert "supersecret" not in message
@@ -403,3 +417,182 @@ def test_client_timeout_and_http_errors_carry_reason_codes() -> None:
     assert classify_failure(rejected.value)[0] == "http_473"
     assert status_session.calls == 1
     assert status_sleep.delays == []
+
+
+Handler = Callable[[web.Request], Awaitable[web.StreamResponse]]
+
+
+async def _serve(handler: Handler) -> tuple[web.AppRunner, str]:
+    """Start a localhost terminal fake.
+
+    Args:
+        handler: Response callback for every GET.
+
+    Returns:
+        The runner, and a base URL ending in ``/v3``.
+    """
+    app = web.Application()
+    app.router.add_get("/{tail:.*}", handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = runner.addresses[0][1]
+    return runner, f"http://127.0.0.1:{port}/v3"
+
+
+def _live_settings(base_url: str, *, api_max_retries: int, api_read_timeout: float) -> Settings:
+    """Build settings aimed at a localhost fake with a short read timeout.
+
+    Args:
+        base_url: Fake terminal base URL.
+        api_max_retries: Retries after the first attempt.
+        api_read_timeout: Socket read timeout in seconds.
+
+    Returns:
+        Settings whose backoff is zero so a retry does not add its own wait.
+    """
+    return Settings(
+        _env_file=None,
+        api_base_url=base_url,
+        api_max_retries=api_max_retries,
+        api_backoff_base=0.0,
+        api_backoff_cap=0.0,
+        api_connect_timeout=2.0,
+        api_read_timeout=api_read_timeout,
+    )
+
+
+def test_stalled_localhost_response_is_cut_off_by_read_timeout() -> None:
+    """A handler that never writes is stopped by the aiohttp read timeout."""
+
+    async def stall(request: web.Request) -> web.StreamResponse:
+        """Hold the response open until the client gives up.
+
+        Args:
+            request: Incoming request. The path is not consulted.
+
+        Returns:
+            A body the client should not still be waiting for.
+        """
+        for _ in range(100):
+            await asyncio.sleep(0.05)
+            transport = request.transport
+            if transport is None or transport.is_closing():
+                return web.Response(status=500, text="closed")
+        return web.Response(text="symbol,expiration\nSPXW,20240119\n")
+
+    async def _run() -> float:
+        runner, base_url = await _serve(stall)
+        try:
+            settings = _live_settings(base_url, api_max_retries=0, api_read_timeout=0.2)
+            async with ThetaDataClient(settings) as client:
+                started = time.monotonic()
+                with pytest.raises(ThetaDataTerminalUnreachableError) as caught:
+                    async for _row in client.list_expirations("SPXW"):
+                        pass
+                elapsed = time.monotonic() - started
+            text = str(caught.value)
+            assert classify_failure(caught.value)[0] == "timeout"
+            assert "read timeout" in text
+            assert "connect timeout" not in text
+            return elapsed
+        finally:
+            await runner.cleanup()
+
+    assert asyncio.run(_run()) < 2
+
+
+def test_retry_recovers_after_a_stalled_attempt(caplog: pytest.LogCaptureFixture) -> None:
+    """The attempt after a read timeout can still return the expiration row."""
+    caplog.set_level(logging.WARNING, logger="curator.thetadata.client.http")
+    hits = {"n": 0}
+
+    async def stall_once(request: web.Request) -> web.StreamResponse:
+        """Stall the first request and answer the retry.
+
+        Args:
+            request: Incoming request. The path is not consulted.
+
+        Returns:
+            One expiration row after the first attempt.
+        """
+        hits["n"] += 1
+        if hits["n"] == 1:
+            for _ in range(100):
+                await asyncio.sleep(0.05)
+                transport = request.transport
+                if transport is None or transport.is_closing():
+                    return web.Response(status=500, text="closed")
+        return web.Response(text="symbol,expiration\nSPXW,20240119\n", content_type="text/csv")
+
+    async def _run() -> date:
+        runner, base_url = await _serve(stall_once)
+        try:
+            settings = _live_settings(base_url, api_max_retries=1, api_read_timeout=0.2)
+            async with ThetaDataClient(settings) as client:
+                started = time.monotonic()
+                rows = [row async for row in client.list_expirations("SPXW")]
+                elapsed = time.monotonic() - started
+        finally:
+            await runner.cleanup()
+        assert elapsed < 2
+        assert hits["n"] == 2
+        assert any("timed out" in record.message for record in caplog.records)
+        return rows[0].expiration
+
+    assert asyncio.run(_run()) == date(2024, 1, 19)
+
+
+def test_connection_timeout_is_classified_as_connect() -> None:
+    """aiohttp's connect timeout is a connect timeout, not a read timeout."""
+
+    async def ready(request: web.Request) -> web.StreamResponse:
+        """Answer immediately if a request arrives.
+
+        Args:
+            request: Incoming request. The path is not consulted.
+
+        Returns:
+            One expiration row.
+        """
+        del request
+        return web.Response(text="symbol,expiration\nSPXW,20240119\n", content_type="text/csv")
+
+    async def _expire(req: object, traces: object = None, timeout: object = None) -> object:
+        """Fail the TCP handshake the way a sock_connect timeout does.
+
+        Args:
+            req: Request the connector was given. Ignored.
+            traces: Trace config. Ignored.
+            timeout: Connect timeout. Ignored.
+
+        Returns:
+            Never.
+
+        Raises:
+            TimeoutError: Always. aiohttp turns this into ``ConnectionTimeoutError``.
+        """
+        del req, traces, timeout
+        raise TimeoutError()
+
+    async def _run() -> str:
+        runner, base_url = await _serve(ready)
+        try:
+            settings = _live_settings(base_url, api_max_retries=0, api_read_timeout=1.0)
+            async with ThetaDataClient(settings) as client:
+                connector = client.session.connector
+                assert connector is not None
+                cast(Any, connector).connect = _expire
+                with pytest.raises(ThetaDataTerminalUnreachableError) as caught:
+                    async for _row in client.list_expirations("SPXW"):
+                        pass
+            text = str(caught.value)
+            assert classify_failure(caught.value)[0] == "timeout"
+            assert "connect timeout" in text
+            assert "read timeout" not in text
+            return text
+        finally:
+            await runner.cleanup()
+
+    asyncio.run(_run())

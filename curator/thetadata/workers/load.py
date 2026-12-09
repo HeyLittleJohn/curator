@@ -139,9 +139,11 @@ def _fail(job: PlanJob, row_count: int, requests: int, exc: BaseException) -> Jo
     reason, message = classify_failure(exc)
     endpoint = failure_endpoint(exc, job.dataset)
     logger.error(
-        "ThetaData job failed root=%s date=%s endpoint=%s reason=%s message=%s",
+        "ThetaData job failed root=%s date=%s dataset=%s expiration=%s endpoint=%s reason=%s message=%s",
         job.symbol,
         job.trade_date.isoformat(),
+        job.dataset,
+        job.expiration.isoformat(),
         endpoint,
         reason,
         message,

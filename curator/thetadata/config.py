@@ -3,6 +3,7 @@
 All settings can be configured via environment variables or CLI arguments.
 """
 
+import math
 from datetime import date
 from enum import Enum
 from functools import lru_cache
@@ -164,25 +165,26 @@ class Settings(BaseSettings):
     @field_validator("api_connect_timeout", "api_read_timeout")
     @classmethod
     def timeout_is_positive(cls, value: float) -> float:
-        """Reject a zero or negative socket timeout.
+        """Reject a socket timeout that is not a positive finite number.
 
         Args:
             value: Connect or read timeout in seconds.
 
         Returns:
-            The same value when it is greater than zero.
+            The same value when it is finite and greater than zero.
 
         Raises:
-            ValueError: The timeout is not positive.
+            ValueError: The timeout is not finite or is not positive. ``inf``
+                and ``nan`` would disable the socket timeout.
         """
-        if value <= 0:
-            raise ValueError("timeout must be > 0")
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError("timeout must be a finite number of seconds greater than 0")
         return value
 
     @field_validator("api_timeout")
     @classmethod
     def legacy_timeout_is_positive(cls, value: float | None) -> float | None:
-        """Reject a zero or negative legacy read timeout.
+        """Reject a legacy read timeout that is not a positive finite number.
 
         Args:
             value: ``api_timeout`` when the caller set it, otherwise ``None``.
@@ -191,10 +193,11 @@ class Settings(BaseSettings):
             The same value.
 
         Raises:
-            ValueError: The timeout is set and is not positive.
+            ValueError: The timeout is set and is not finite or not positive.
+                ``inf`` and ``nan`` would disable the read timeout.
         """
-        if value is not None and value <= 0:
-            raise ValueError("api_timeout must be > 0")
+        if value is not None and (not math.isfinite(value) or value <= 0):
+            raise ValueError("api_timeout must be a finite number of seconds greater than 0")
         return value
 
     @field_validator("api_max_retries")
