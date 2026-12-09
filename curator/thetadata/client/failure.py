@@ -1,8 +1,9 @@
 """Reason codes for a failed ThetaData request.
 
-``theta.progress`` has status and a row count, and no column for an error
-message. Callers log the reason with the job identity and prefix the scrubbed
-outcome text with the same code so a day summary can count them.
+A failed job stores the scrubbed reason on ``theta.progress.error``. Callers
+also log it with the job identity. The outcome text is prefixed with the same
+code so a day summary can count them. A finished or requeued row clears the
+column.
 """
 
 from __future__ import annotations

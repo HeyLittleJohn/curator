@@ -18,6 +18,7 @@ import aiohttp.web as web
 import pytest
 from pydantic import ValidationError
 
+from curator.thetadata.backfill import _claim_loop
 from curator.thetadata.client.failure import FAILURE_REASON, classify_failure
 from curator.thetadata.client.http import ThetaDataClient
 from curator.thetadata.config import Settings
@@ -26,7 +27,7 @@ from curator.thetadata.jobs import PlanJob
 from curator.thetadata.limits import reset_request_slots
 from curator.thetadata.mapping import PendingFact
 from curator.thetadata.nightly import LOADED, NightlyReport, format_nightly_report
-from curator.thetadata.progress import FAILED
+from curator.thetadata.progress import DONE, FAILED, ORDER_NEWEST, MemoryProgressStore
 from curator.thetadata.report import LoadReport, empty_bytes, format_failure_reasons, format_load_report
 from curator.thetadata.workers.load import JobOutcome, load_one
 
@@ -337,6 +338,59 @@ def test_http_status_is_the_failure_reason(caplog: pytest.LogCaptureFixture) -> 
     assert "endpoint=option/history/ohlc" in message
     assert "reason=http_500" in message
     assert "supersecret" not in message
+
+
+def test_timeout_reason_is_stored_and_cleared() -> None:
+    """A timed-out claim writes ``timeout:`` on the progress row, then clears it.
+
+    Completion and a later requeue both leave ``error`` empty. The claim loop
+    is what persists ``outcome.error``; dropping that argument fails this test.
+    """
+    store = MemoryProgressStore()
+    job = _job()
+    store.sync([job])
+    sleep = _Sleep()
+    session = _Session(aiohttp.ServerTimeoutError())
+    client = _client(session, sleep, api_max_retries=0)
+
+    async def _process(claimed: Sequence[PlanJob]) -> list[JobOutcome]:
+        """Load each claimed job against the scripted timeout.
+
+        Args:
+            claimed: Jobs the queue just marked running.
+
+        Returns:
+            One failed outcome per claimed job.
+        """
+        return [await load_one(client, item, None, 1000, _persist) for item in claimed]
+
+    outcomes = asyncio.run(
+        _claim_loop(
+            database_url=None,
+            queue=store,
+            start=job.trade_date,
+            end=job.trade_date,
+            datasets=[job.dataset],
+            limit=1,
+            process=_process,
+            order=ORDER_NEWEST,
+        )
+    )
+    assert len(outcomes) == 1
+    assert outcomes[0].reason == "timeout"
+    assert outcomes[0].error is not None
+    stored = store.failure_text(job)
+    assert stored is not None
+    assert stored == outcomes[0].error
+    assert stored.startswith("timeout:")
+    assert "read timeout" in stored
+    store.mark(job, DONE, 4, error=stored)
+    assert store.failure_text(job) is None
+    store.mark(job, FAILED, 0, error=stored)
+    assert store.failure_text(job) == stored
+    stats = store.sync([job])
+    assert stats.requeued_failed == 1
+    assert store.failure_text(job) is None
 
 
 def test_summary_breaks_down_failure_reasons() -> None:

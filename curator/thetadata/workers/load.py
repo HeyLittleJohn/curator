@@ -123,8 +123,8 @@ def _outcome(
 def _fail(job: PlanJob, row_count: int, requests: int, exc: BaseException) -> JobOutcome:
     """Log a failed job and return its outcome.
 
-    ``theta.progress`` has no error column, so the reason is logged with the
-    job identity and stored only on the outcome.
+    The scrubbed reason is logged with the job identity and returned on the
+    outcome so the queue can store it on ``theta.progress.error``.
 
     Args:
         job: Job that failed.
