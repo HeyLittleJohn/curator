@@ -346,11 +346,13 @@ def _run_load(
     import asyncio
 
     from curator.thetadata.backfill import run_backfill
+    from curator.thetadata.progress import parse_claim_order
     from curator.thetadata.report import format_load_report
 
     start_day, end_day = _plan_dates(start, end)
     width = _strike_range_option(strike_range)
     try:
+        chosen = parse_claim_order(order)
         lock_env = os.environ.get("THETADATA_LOCK_PATH", "").strip()
         report = asyncio.run(
             run_backfill(
@@ -363,7 +365,7 @@ def _run_load(
                 strike_range=width,
                 worker_count=workers,
                 lock_path=Path(lock_env) if lock_env else None,
-                order=order,
+                order=chosen,
                 near_dte=near_dte,
                 weekly_dte=weekly_dte,
                 standard_dte=standard_dte,

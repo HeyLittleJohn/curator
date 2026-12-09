@@ -10,6 +10,8 @@ sleeps until 17:15 and then runs. Weekends and NYSE holidays exit without
 loading; the next trading day's run catches sessions still inside the lookback.
 The lookback is a count of NYSE sessions ending today, clamped to 2022-05-16.
 Sessions in that window that are already done or empty are not requested.
+Those sessions are still loaded oldest first. The backfill command's
+newest-first default does not apply here.
 Sessions that were never planned, or that still have pending, running, or
 failed rows, are planned and loaded. A second run of a finished window makes
 no terminal requests and writes nothing.

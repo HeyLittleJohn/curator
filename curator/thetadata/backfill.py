@@ -209,30 +209,26 @@ def _ordered_sessions(start: date, end: date, order: str) -> tuple[date, ...]:
 
 
 def _day_needs_work(
-    database_url: str | None,
-    queue: ProgressQueue | None,
     day: date,
     datasets: Sequence[str],
     covered: Mapping[str, frozenset[date]],
+    unfinished: frozenset[date],
 ) -> bool:
     """Return whether one session still needs a plan or a claim.
 
     Args:
-        database_url: Postgres URL. Ignored when ``queue`` is set.
-        queue: Progress queue.
         day: Session date.
         datasets: Datasets that must each be finished.
-        covered: Sessions that already have a row for each dataset. A missing
-            dataset is unfinished without a status query.
+        covered: Sessions that already have a row for each dataset.
+        unfinished: Sessions with a pending, running, or failed row. Read once
+            for the whole range by ``ProgressQueue.unfinished_dates``.
 
     Returns:
-        True when a dataset has no row, or a row is pending, running, or failed.
+        True when the session is unfinished or a dataset has no row.
     """
-    if any(day not in covered[name] for name in datasets):
+    if day in unfinished:
         return True
-    with _open_queue(database_url, queue) as store:
-        census = store.census(start=day, end=day, datasets=datasets)
-    return bool(census.pending or census.running or census.failed)
+    return any(day not in covered[name] for name in datasets)
 
 
 async def _claim_loop(
@@ -325,9 +321,10 @@ async def _drain_sessions(
         return []
     with _open_queue(database_url, queue) as store:
         covered = store.covered_dates(start=effective_start, end=effective_end, datasets=datasets)
+        unfinished = store.unfinished_dates(start=effective_start, end=effective_end, datasets=datasets)
     outcomes: list[JobOutcome] = []
     for day in days:
-        if not _day_needs_work(database_url, queue, day, datasets, covered):
+        if not _day_needs_work(day, datasets, covered, unfinished):
             continue
         with _open_queue(database_url, queue) as store:
             run_plan(
