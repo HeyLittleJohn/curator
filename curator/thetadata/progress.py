@@ -15,9 +15,10 @@ later expiration first and then the dataset name descending (``quotes``,
 not keep that ``ORDER BY`` in ``RETURNING``, so the store sorts the claimed
 jobs by ``(trade_date, expiration, dataset)`` after the statement.
 ``unfinished_dates`` is one ``SELECT DISTINCT`` of sessions that still have a
-pending, running, or failed row. The in-memory store uses one lock around the
-same transitions for tests and for a plan that has no database URL. CI does
-not open Postgres.
+pending, running, or failed row. A failed row stores sanitized failure text
+in ``error`` and clears it when the job is requeued or finished. The
+in-memory store uses one lock around the same transitions for tests and for
+a plan that has no database URL. CI does not open Postgres.
 """
 
 from __future__ import annotations
@@ -245,13 +246,15 @@ class ProgressQueue(Protocol):
         """
         ...
 
-    def mark(self, job: PlanJob, status: str, row_count: int) -> None:
-        """Set the status and row count of an existing job.
+    def mark(self, job: PlanJob, status: str, row_count: int, error: str | None = None) -> None:
+        """Set the status, row count, and failure text of an existing job.
 
         Args:
             job: Job identity.
             status: One of the progress statuses.
             row_count: Non-negative row count.
+            error: Failure text. Stored only when ``status`` is ``failed``,
+                after secrets are removed. Any other status clears it.
         """
         ...
 
@@ -497,6 +500,24 @@ def _claim_order_sql(order: str) -> str:
     return '"date", expiration, dataset'
 
 
+def _failure_text(status: str, error: str | None) -> str | None:
+    """Return the failure text to store.
+
+    Args:
+        status: Progress status being written.
+        error: Caller-supplied text. May contain a DSN.
+
+    Returns:
+        Sanitized text when ``status`` is ``failed`` and ``error`` is set.
+        ``None`` for every other status, which clears a previous failure.
+    """
+    if status != FAILED or error is None:
+        return None
+    from curator.thetadata.exceptions import sanitize_text
+
+    return sanitize_text(error)
+
+
 def claim_sql(
     *,
     start: date | None = None,
@@ -567,6 +588,7 @@ class _MemoryRow:
     interval_s: int | None
     row_count: int
     updated_at: datetime
+    error: str | None = None
 
     def snapshot(self) -> ProgressSnapshot:
         """Return the immutable view used by ``classify_job``.
@@ -829,19 +851,21 @@ class MemoryProgressStore:
                 found.add(row.trade_date)
         return frozenset(found)
 
-    def mark(self, job: PlanJob, status: str, row_count: int) -> None:
-        """Set the status and row count of an existing job.
+    def mark(self, job: PlanJob, status: str, row_count: int, error: str | None = None) -> None:
+        """Set the status, row count, and failure text of an existing job.
 
         Args:
             job: Job identity.
             status: One of the progress statuses.
             row_count: Non-negative row count.
+            error: Failure text. Stored only when ``status`` is ``failed``.
 
         Raises:
             KeyError: The job has not been synced.
             ProgressError: The status or row count is invalid.
         """
         _require_status(status, row_count)
+        stored = _failure_text(status, error)
         now = datetime.now(timezone.utc)
         with self._lock:
             row = self._rows.get(job.key())
@@ -850,8 +874,27 @@ class MemoryProgressStore:
             row.status = status
             row.row_count = row_count
             row.interval_s = job.interval_s
+            row.error = stored
             row.updated_at = now
             self.writes += 1
+
+    def failure_text(self, job: PlanJob) -> str | None:
+        """Return the sanitized failure text stored for one job.
+
+        Args:
+            job: Job identity.
+
+        Returns:
+            The stored text, or ``None`` when the row has no failure.
+
+        Raises:
+            KeyError: The job has not been synced.
+        """
+        with self._lock:
+            row = self._rows.get(job.key())
+            if row is None:
+                raise KeyError("progress row does not exist")
+            return row.error
 
     def pending_jobs(self, *, start: date, end: date, datasets: Sequence[str]) -> list[PlanJob]:
         """Return pending jobs in a session range.
@@ -933,6 +976,7 @@ class MemoryProgressStore:
             row.status = PENDING
             row.interval_s = job.interval_s
             row.row_count = 0
+            row.error = None
             row.updated_at = now
             stats["requeued_failed"] += 1
             stats["writes"] += 1
@@ -1219,13 +1263,14 @@ class PostgresProgressStore:
         rows = self._connection.execute(text(statement), {"start": start, "end": end}).mappings()
         return frozenset(_as_date(row["trade_date"]) for row in rows)
 
-    def mark(self, job: PlanJob, status: str, row_count: int) -> None:
-        """Set the status and row count of an existing job.
+    def mark(self, job: PlanJob, status: str, row_count: int, error: str | None = None) -> None:
+        """Set the status, row count, and failure text of an existing job.
 
         Args:
             job: Job identity.
             status: One of the progress statuses.
             row_count: Non-negative row count.
+            error: Failure text. Stored only when ``status`` is ``failed``.
 
         Raises:
             KeyError: The job has not been synced.
@@ -1239,6 +1284,7 @@ class PostgresProgressStore:
                 SET status = :status,
                     row_count = :row_count,
                     interval_s = :interval_s,
+                    error = :error,
                     updated_at = clock_timestamp()
                 WHERE dataset = :dataset
                   AND "date" = :trade_date
@@ -1250,6 +1296,7 @@ class PostgresProgressStore:
                 "status": status,
                 "row_count": row_count,
                 "interval_s": job.interval_s,
+                "error": _failure_text(status, error),
                 "dataset": job.dataset,
                 "trade_date": job.trade_date,
                 "expiration": job.expiration,
@@ -1257,6 +1304,45 @@ class PostgresProgressStore:
         ).fetchall()
         if not result:
             raise KeyError("progress row does not exist")
+
+    def failure_text(self, job: PlanJob) -> str | None:
+        """Return the sanitized failure text stored for one job.
+
+        Args:
+            job: Job identity.
+
+        Returns:
+            The stored text, or ``None`` when the row has no failure.
+
+        Raises:
+            KeyError: The job has not been synced.
+        """
+        rows = (
+            self._connection.execute(
+                text(
+                    f"""
+                    SELECT error
+                    FROM {_SCHEMA}.progress
+                    WHERE dataset = :dataset
+                      AND "date" = :trade_date
+                      AND expiration = :expiration
+                    """
+                ),
+                {
+                    "dataset": job.dataset,
+                    "trade_date": job.trade_date,
+                    "expiration": job.expiration,
+                },
+            )
+            .mappings()
+            .all()
+        )
+        if not rows:
+            raise KeyError("progress row does not exist")
+        value = rows[0]["error"]
+        if value is None:
+            return None
+        return str(value)
 
     def pending_jobs(self, *, start: date, end: date, datasets: Sequence[str]) -> list[PlanJob]:
         """Return pending jobs in a session range.
@@ -1407,6 +1493,7 @@ class PostgresProgressStore:
             SET status = '{PENDING}',
                 interval_s = :interval_s,
                 row_count = 0,
+                error = NULL,
                 updated_at = clock_timestamp()
             WHERE dataset = :dataset
               AND "date" = :trade_date

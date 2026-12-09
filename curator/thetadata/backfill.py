@@ -10,12 +10,12 @@ session downloads. ``oldest`` walks forward. Claiming is ``FOR UPDATE SKIP
 LOCKED`` ordered by session date, so a claim that spans dates cannot take an
 older session while a newer one is still pending. Workers stream and upsert.
 The parent holds the machine lock for the whole run so a second backfill
-cannot open its own request semaphore.
+cannot open its own request semaphore. The default pool is 4 processes, the
+same cap as the account-wide HTTP semaphore.
 """
 
 from __future__ import annotations
 
-import os
 from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import date, datetime, timezone
@@ -25,11 +25,18 @@ from aiomultiprocess import Pool
 
 from curator.thetadata.calendar import trading_sessions
 from curator.thetadata.client.http import ThetaDataClient
-from curator.thetadata.config import Settings
+from curator.thetadata.config import (
+    DEFAULT_BACKFILL_WORKERS,
+    NEAR_EXPIRATION_DTE,
+    ROLL_IN_EXPIRATION_DTE,
+    STANDARD_EXPIRATION_DTE,
+    WEEKLY_EXPIRATION_DTE,
+    Settings,
+)
 from curator.thetadata.jobs import PlanJob
 from curator.thetadata.limits import backfill_lock
 from curator.thetadata.mapping import LoadError, PendingFact
-from curator.thetadata.planner import load_spxw_expirations, parse_datasets, run_plan
+from curator.thetadata.planner import load_spxw_expirations, parse_datasets, run_plan, validate_selection_bounds
 from curator.thetadata.progress import (
     DONE,
     EMPTY,
@@ -168,6 +175,21 @@ def _failed(job: PlanJob, message: str) -> JobOutcome:
     )
 
 
+def _worker_count(worker_count: int | None) -> int:
+    """Return the pool size.
+
+    Args:
+        worker_count: Caller override. ``None`` uses 4, matching the account
+            concurrency cap rather than the machine's CPU count.
+
+    Returns:
+        The number of worker processes.
+    """
+    if worker_count is None:
+        return DEFAULT_BACKFILL_WORKERS
+    return worker_count
+
+
 def _ordered_sessions(start: date, end: date, order: str) -> tuple[date, ...]:
     """Return NYSE sessions in claim order.
 
@@ -199,7 +221,7 @@ def _day_needs_work(
         datasets: Datasets that must each be finished.
         covered: Sessions that already have a row for each dataset.
         unfinished: Sessions with a pending, running, or failed row. Read once
-            for the whole range.
+            for the whole range by ``ProgressQueue.unfinished_dates``.
 
     Returns:
         True when the session is unfinished or a dataset has no row.
@@ -249,7 +271,7 @@ async def _claim_loop(
             finished = [_failed(job, "worker returned no outcome") for job in claimed]
         with _open_queue(database_url, queue) as store:
             for outcome in finished:
-                store.mark(outcome.as_job(), outcome.status, outcome.row_count)
+                store.mark(outcome.as_job(), outcome.status, outcome.row_count, error=outcome.error)
         outcomes.extend(finished)
     return outcomes
 
@@ -264,6 +286,10 @@ async def _drain_sessions(
     queue: ProgressQueue | None,
     datasets: Sequence[str],
     max_dte: int | None,
+    near_dte: int,
+    weekly_dte: int,
+    standard_dte: int,
+    roll_in_dte: int,
     limit: int,
     process: ProcessBatch,
 ) -> list[JobOutcome]:
@@ -279,6 +305,10 @@ async def _drain_sessions(
         queue: Progress queue.
         datasets: Datasets to load.
         max_dte: Optional calendar DTE cap.
+        near_dte: VS3D near window.
+        weekly_dte: VS3D weekly window.
+        standard_dte: VS3D standard window.
+        roll_in_dte: VS3D roll-in window.
         limit: Jobs to claim at once.
         process: Runs one claimed batch.
 
@@ -305,6 +335,10 @@ async def _drain_sessions(
                 max_dte=max_dte,
                 queue=store,
                 horizon_end=effective_end,
+                near_dte=near_dte,
+                weekly_dte=weekly_dte,
+                standard_dte=standard_dte,
+                roll_in_dte=roll_in_dte,
                 materialize=False,
             )
         finished = await _claim_loop(
@@ -331,6 +365,10 @@ async def _execute_pool(
     effective_end: date,
     datasets: Sequence[str],
     max_dte: int | None,
+    near_dte: int,
+    weekly_dte: int,
+    standard_dte: int,
+    roll_in_dte: int,
     strike_range: int | None,
     batch_size: int,
     worker_count: int,
@@ -347,6 +385,10 @@ async def _execute_pool(
         effective_end: Last session date.
         datasets: Datasets to claim.
         max_dte: Optional calendar DTE cap.
+        near_dte: VS3D near window.
+        weekly_dte: VS3D weekly window.
+        standard_dte: VS3D standard window.
+        roll_in_dte: VS3D roll-in window.
         strike_range: Strike window width.
         batch_size: Insert batch size.
         worker_count: Worker processes. Also the claim batch size.
@@ -378,6 +420,10 @@ async def _execute_pool(
             queue=queue,
             datasets=datasets,
             max_dte=max_dte,
+            near_dte=near_dte,
+            weekly_dte=weekly_dte,
+            standard_dte=standard_dte,
+            roll_in_dte=roll_in_dte,
             limit=worker_count,
             process=process,
         )
@@ -393,6 +439,10 @@ async def _execute_inline(
     effective_end: date,
     datasets: Sequence[str],
     max_dte: int | None,
+    near_dte: int,
+    weekly_dte: int,
+    standard_dte: int,
+    roll_in_dte: int,
     strike_range: int | None,
     batch_size: int,
     writer: Callable[[PlanJob, Sequence[PendingFact]], int] | None,
@@ -409,6 +459,10 @@ async def _execute_inline(
         effective_end: Last session date.
         datasets: Datasets to claim.
         max_dte: Optional calendar DTE cap.
+        near_dte: VS3D near window.
+        weekly_dte: VS3D weekly window.
+        standard_dte: VS3D standard window.
+        roll_in_dte: VS3D roll-in window.
         strike_range: Strike window width.
         batch_size: Insert batch size.
         writer: In-process sink. ``None`` writes to postgres.
@@ -460,6 +514,10 @@ async def _execute_inline(
             queue=queue,
             datasets=datasets,
             max_dte=max_dte,
+            near_dte=near_dte,
+            weekly_dte=weekly_dte,
+            standard_dte=standard_dte,
+            roll_in_dte=roll_in_dte,
             limit=1,
             process=process,
         )
@@ -500,12 +558,18 @@ async def run_backfill(
     use_pool: bool = True,
     writer: Callable[[PlanJob, Sequence[PendingFact]], int] | None = None,
     order: str = ORDER_NEWEST,
+    near_dte: int = NEAR_EXPIRATION_DTE,
+    weekly_dte: int = WEEKLY_EXPIRATION_DTE,
+    standard_dte: int = STANDARD_EXPIRATION_DTE,
+    roll_in_dte: int = ROLL_IN_EXPIRATION_DTE,
 ) -> LoadReport:
     """Plan a range and load the jobs that are not already finished.
 
     The default claims the newest unfinished session and finishes it before
     planning the next older one. ``oldest`` walks forward from the start.
-    Resume skips sessions that are already done or empty.
+    Resume skips sessions that are already done or empty. Each session is
+    planned on its own, so a multi-year range does not build the full job
+    list before the first download.
 
     Args:
         start: First date. Dates before 2022-05-16 are clamped.
@@ -513,10 +577,10 @@ async def run_backfill(
         api_base_url: Theta Terminal v3 base URL.
         database_url: Postgres URL. Required for the process pool. Not logged.
         datasets: Datasets to load. ``None`` loads every SPXW dataset.
-        max_dte: Optional calendar DTE cap. ``None`` keeps every listed expiration.
+        max_dte: Optional extra calendar DTE cap after VS3D selection.
         strike_range: Strikes on each side of ATM. ``None`` is the full chain.
             The default is 125. Open interest and EOD ignore it.
-        worker_count: Worker processes. ``None`` uses the machine default.
+        worker_count: Worker processes. ``None`` uses 4.
         lock_path: Machine lock file. ``None`` uses ``/tmp/curator-theta.lock``.
         batch_size: Insert batch size.
         queue: Progress queue. ``None`` opens postgres, or a fresh memory queue
@@ -525,6 +589,11 @@ async def run_backfill(
         writer: In-process sink used instead of postgres. Tests pass this with
             ``use_pool`` false.
         order: ``newest`` (default) or ``oldest``.
+        near_dte: Inclusive DTE that keeps every listed expiration.
+        weekly_dte: Inclusive DTE for non-third-Friday weeklies.
+        standard_dte: Inclusive DTE for monthlies, quarterlies, and end-of-month.
+        roll_in_dte: Inclusive DTE for the next standard expiration past
+            ``standard_dte``.
 
     Returns:
         Counts and byte sizes. A second call after every session in the range
@@ -532,7 +601,7 @@ async def run_backfill(
 
     Raises:
         LoadError: The request cannot be run.
-        PlanRangeError: The dates, datasets, or DTE cap are not usable.
+        PlanRangeError: The dates, datasets, DTE cap, or VS3D windows are not usable.
         PlanFloorError: The range ends before 2022-05-16.
         ProgressError: ``order`` is not ``newest`` or ``oldest``.
     """
@@ -542,6 +611,7 @@ async def run_backfill(
         raise LoadError("database URL is required")
     effective_start, effective_end, sessions_loaded, sessions_full = session_span(start, end)
     selected = parse_datasets(datasets)
+    validate_selection_bounds(max_dte, near_dte, weekly_dte, standard_dte, roll_in_dte)
     if queue is None and database_url is None:
         queue = MemoryProgressStore()
     lock = lock_path or Path("/tmp/curator-theta.lock")
@@ -554,6 +624,10 @@ async def run_backfill(
             effective_end=effective_end,
             datasets=selected,
             max_dte=max_dte,
+            near_dte=near_dte,
+            weekly_dte=weekly_dte,
+            standard_dte=standard_dte,
+            roll_in_dte=roll_in_dte,
             strike_range=strike_range,
             batch_size=batch_size,
             worker_count=worker_count,
@@ -592,6 +666,10 @@ async def _load(
     effective_end: date,
     datasets: tuple[str, ...],
     max_dte: int | None,
+    near_dte: int,
+    weekly_dte: int,
+    standard_dte: int,
+    roll_in_dte: int,
     strike_range: int | None,
     batch_size: int,
     worker_count: int | None,
@@ -606,12 +684,16 @@ async def _load(
         database_url: Postgres URL, or ``None`` for an in-memory queue.
         api_base_url: Terminal base URL.
         effective_start: Start after the floor clamp.
-        effective_end: End date.
+        effective_end: End date. Also the placeholder horizon.
         datasets: Datasets to load.
         max_dte: Optional DTE cap.
+        near_dte: VS3D near window.
+        weekly_dte: VS3D weekly window.
+        standard_dte: VS3D standard window.
+        roll_in_dte: VS3D roll-in window.
         strike_range: Strike window width.
         batch_size: Insert batch size.
-        worker_count: Pool size.
+        worker_count: Pool size. ``None`` uses 4.
         use_pool: Use worker processes when true.
         writer: Optional in-process sink.
         order: ``newest`` or ``oldest``. Already validated.
@@ -637,13 +719,17 @@ async def _load(
                 effective_end=effective_end,
                 datasets=datasets,
                 max_dte=max_dte,
+                near_dte=near_dte,
+                weekly_dte=weekly_dte,
+                standard_dte=standard_dte,
+                roll_in_dte=roll_in_dte,
                 strike_range=strike_range,
                 batch_size=batch_size,
                 writer=writer,
                 order=order,
             )
             return outcomes, 1
-    workers = worker_count if worker_count is not None else os.cpu_count() or 1
+    workers = _worker_count(worker_count)
     if database_url is None:
         raise LoadError("database URL is required")
     outcomes = await _execute_pool(
@@ -655,6 +741,10 @@ async def _load(
         effective_end=effective_end,
         datasets=datasets,
         max_dte=max_dte,
+        near_dte=near_dte,
+        weekly_dte=weekly_dte,
+        standard_dte=standard_dte,
+        roll_in_dte=roll_in_dte,
         strike_range=strike_range,
         batch_size=batch_size,
         worker_count=workers,
