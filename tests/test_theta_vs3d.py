@@ -7,6 +7,7 @@ or ThetaData.
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Iterable
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -370,3 +371,71 @@ def test_nightly_keeps_the_oldest_walk(tmp_path: Path, monkeypatch: pytest.Monke
 
     asyncio.run(_run())
     assert seen["order"] == ORDER_OLDEST
+
+
+def test_roll_in_does_not_invent_an_end_of_month_inside_a_cut_month() -> None:
+    """A month the window only clips keeps its real end, not the last in-window date."""
+    session = date(2026, 5, 1)
+    clipped = date(2026, 12, 4)
+    monthly = date(2026, 12, 18)
+    month_end = date(2026, 12, 31)
+    selected = select_spxw_expirations(session, [session, clipped, monthly, month_end])
+    assert session in selected
+    assert clipped not in selected
+    assert monthly not in selected
+    assert month_end not in selected
+    assert (clipped - session).days <= 220
+    assert (month_end - session).days > 220
+
+
+def test_monthly_candidate_lookups_stay_cached_across_sessions(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Single-day NYSE lookups follow the month count, not sessions times months."""
+    from curator.thetadata import planner
+
+    planner._monthly_candidate.cache_clear()
+    calls = {"n": 0}
+    real = planner.trading_sessions
+
+    def counting(start: date, end: date) -> tuple[object, ...]:
+        """Count one-day schedule builds and return the real sessions.
+
+        Args:
+            start: First date.
+            end: Last date.
+
+        Returns:
+            The real NYSE sessions.
+        """
+        if start == end:
+            calls["n"] += 1
+        return real(start, end)
+
+    monkeypatch.setattr(planner, "trading_sessions", counting)
+    listed = _weekdays(date(2012, 6, 1), 366 * 16)
+    sessions = trading_sessions(date(2022, 5, 16), date(2024, 12, 31))
+    assert len(sessions) > 600
+    for session in sessions:
+        select_spxw_expirations(session.trade_date, listed)
+    first = calls["n"]
+    assert first < 120
+    for session in sessions:
+        select_spxw_expirations(session.trade_date, listed)
+    assert calls["n"] == first
+
+
+def test_multi_year_plan_finishes_in_about_a_second() -> None:
+    """A 2022-2026 plan over a decade of listed dates does not rebuild the calendar per session."""
+    listed = _weekdays(date(2012, 6, 1), 366 * 12)
+    listed.append(date(2089, 6, 30))
+    started = time.perf_counter()
+    result = run_plan(
+        listed,
+        date(2022, 5, 16),
+        date(2026, 11, 23),
+        datasets=["eod"],
+        materialize=False,
+    )
+    elapsed = time.perf_counter() - started
+    assert result.counts.sessions > 1000
+    assert result.counts.jobs > 0
+    assert elapsed < 5, f"multi-year plan took {elapsed:.2f}s"

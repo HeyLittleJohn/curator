@@ -231,6 +231,7 @@ def plan(
         parse_datasets,
         resolve_range,
         run_plan,
+        validate_selection_bounds,
     )
     from curator.thetadata.progress import open_progress_store
 
@@ -238,8 +239,7 @@ def plan(
     try:
         resolve_range(start_day, end_day)
         parse_datasets(dataset)
-        if max_dte is not None and max_dte < 0:
-            raise PlanError("max_dte must be >= 0")
+        validate_selection_bounds(max_dte, near_dte, weekly_dte, standard_dte, roll_in_dte)
         expirations = fetch_spxw_expirations(api_url)
         with open_progress_store(_blank(database_url)) as store:
             result = run_plan(

@@ -16,7 +16,10 @@ through 50. Monthlies (third Friday, or the Thursday before it when that
 Friday is an NYSE holiday), quarterlies (those monthlies in March, June,
 September, and December), and end-of-month (the last listed weekday expiration
 of the month) are kept through 183, plus the next one of those dates through
-220. ``max_dte`` is an optional extra cap applied after that selection.
+220. The monthly NYSE candidate is cached, and only months that intersect the
+session's window are classified, with every listed date in those months kept
+so end-of-month stays exact. ``max_dte`` is an optional extra cap applied
+after that selection.
 
 The live expiration list has returned 2305 dates from 2012-06-01 through
 2089-06-30. That last date sits decades after any listed SPXW series and is
@@ -36,9 +39,11 @@ when the end is on or after it. A range that ends before the floor is refused.
 from __future__ import annotations
 
 import asyncio
+from bisect import bisect_left, bisect_right
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
+from functools import lru_cache
 from typing import Protocol
 
 from curator.thetadata.calendar import trading_sessions
@@ -260,13 +265,19 @@ def select_spxw_expirations(
         PlanRangeError: A threshold is negative.
     """
     _validate_expiration_window(near_dte, weekly_dte, standard_dte, roll_in_dte)
-    unique = tuple(sorted(set(listed)))
+    unique, by_month = _expiration_index(listed)
     if not unique:
         return ()
-    standards = _standard_expirations(set(unique))
+    horizon = max(near_dte, weekly_dte, standard_dte, roll_in_dte)
+    window_end = session + timedelta(days=horizon)
+    months = _months_covering(session, window_end)
+    scoped: set[date] = set()
+    for month in months:
+        scoped.update(by_month.get(month, ()))
+    standards = _standard_expirations(scoped, months)
     chosen: set[date] = set()
     roll_in: date | None = None
-    for expiration in unique:
+    for expiration in unique[bisect_left(unique, session) : bisect_right(unique, window_end)]:
         dte = calendar_dte(session, expiration)
         if dte < 0:
             continue
@@ -669,6 +680,34 @@ def _horizon_anchor(plan_end: date, horizon_end: date | None) -> date:
     return horizon_end
 
 
+def validate_selection_bounds(
+    max_dte: int | None,
+    near_dte: int,
+    weekly_dte: int,
+    standard_dte: int,
+    roll_in_dte: int,
+) -> None:
+    """Reject a negative DTE cap or VS3D window before any terminal request.
+
+    Args:
+        max_dte: Optional extra cap applied after selection. ``None`` adds no cap.
+        near_dte: Inclusive DTE that keeps every listed expiration.
+        weekly_dte: Inclusive DTE for non-third-Friday weeklies.
+        standard_dte: Inclusive DTE for monthlies, quarterlies, and end-of-month.
+        roll_in_dte: Inclusive DTE for the next standard expiration past
+            ``standard_dte``.
+
+    Returns:
+        None.
+
+    Raises:
+        PlanRangeError: ``max_dte`` or any window is negative.
+    """
+    if max_dte is not None and max_dte < 0:
+        raise PlanRangeError("max_dte must be >= 0")
+    _validate_expiration_window(near_dte, weekly_dte, standard_dte, roll_in_dte)
+
+
 def _validate_expiration_window(near_dte: int, weekly_dte: int, standard_dte: int, roll_in_dte: int) -> None:
     """Reject a negative VS3D threshold.
 
@@ -726,33 +765,126 @@ def _is_weekly_friday(expiration: date) -> bool:
     return expiration.weekday() == 4 and expiration != _third_friday(expiration.year, expiration.month)
 
 
-def _standard_expirations(listed: set[date]) -> set[date]:
-    """Return monthlies, quarterlies, and end-of-month dates that are listed.
+_INDEX_LIMIT = 8
+_EXPIRATION_INDEX: dict[
+    int,
+    tuple[tuple[date, ...], tuple[date, ...], dict[tuple[int, int], tuple[date, ...]]],
+] = {}
+
+
+def _expiration_index(
+    listed: Sequence[date],
+) -> tuple[tuple[date, ...], Mapping[tuple[int, int], tuple[date, ...]]]:
+    """Return sorted unique expirations and those dates grouped by month.
+
+    A tuple is indexed once. ``run_plan`` passes the same tuple into every
+    session, so a multi-year plan sorts the listed set a single time.
+
+    Args:
+        listed: Expiration dates. Duplicates collapse. Order does not matter.
+
+    Returns:
+        Unique dates ascending, and ``(year, month)`` to the listed dates in
+        that month, also ascending.
+    """
+    if isinstance(listed, tuple):
+        cached = _EXPIRATION_INDEX.get(id(listed))
+        if cached is not None and cached[0] is listed:
+            return cached[1], cached[2]
+    unique = tuple(sorted(set(listed)))
+    grouped: dict[tuple[int, int], list[date]] = {}
+    for day in unique:
+        grouped.setdefault((day.year, day.month), []).append(day)
+    by_month = {key: tuple(days) for key, days in grouped.items()}
+    if isinstance(listed, tuple):
+        if len(_EXPIRATION_INDEX) >= _INDEX_LIMIT:
+            _EXPIRATION_INDEX.clear()
+        _EXPIRATION_INDEX[id(listed)] = (listed, unique, by_month)
+    return unique, by_month
+
+
+def _months_covering(start: date, end: date) -> set[tuple[int, int]]:
+    """Return the calendar months that intersect an inclusive date span.
+
+    Args:
+        start: First date.
+        end: Last date. When ``end`` is before ``start``, the result is empty.
+
+    Returns:
+        ``(year, month)`` pairs from ``start``'s month through ``end``'s month.
+    """
+    if end < start:
+        return set()
+    months: set[tuple[int, int]] = set()
+    year, month = start.year, start.month
+    last = (end.year, end.month)
+    while (year, month) <= last:
+        months.add((year, month))
+        if month == 12:
+            year += 1
+            month = 1
+        else:
+            month += 1
+    return months
+
+
+def _standard_expirations(listed: set[date], months: set[tuple[int, int]]) -> set[date]:
+    """Return monthlies, quarterlies, and end-of-month dates in the given months.
 
     Quarterlies are the monthlies of March, June, September, and December, so
     they are included by collecting monthlies. End-of-month is the last listed
-    weekday expiration of each month.
+    weekday expiration of each month. Every listed date in an included month is
+    kept for that calculation, including dates outside the DTE window, so a
+    window that cuts through a month does not invent an earlier end-of-month.
 
     Args:
         listed: Unique expiration dates.
+        months: ``(year, month)`` pairs that intersect the session's DTE window.
 
     Returns:
-        The standard dates that appear in ``listed``.
+        The standard dates that appear in ``listed`` and fall in ``months``.
     """
+    scoped = {day for day in listed if (day.year, day.month) in months}
     found: set[date] = set()
-    for year, month in {(day.year, day.month) for day in listed}:
-        monthly = _listed_monthly(year, month, listed)
+    for year, month in months:
+        monthly = _listed_monthly(year, month, scoped)
         if monthly is not None:
             found.add(monthly)
-    found.update(_eom_expirations(listed))
+    found.update(_eom_expirations(scoped))
     return found
+
+
+@lru_cache(maxsize=None)
+def _monthly_candidate(year: int, month: int) -> date | None:
+    """Return the monthly expiration for one calendar month.
+
+    The monthly is the third Friday. When that Friday is not an NYSE session,
+    it is the Thursday before. The result is cached: a multi-year plan asks
+    for the same month from every session, and ``trading_sessions`` rebuilds
+    the NYSE schedule on each call.
+
+    Args:
+        year: Calendar year.
+        month: Calendar month, 1 through 12.
+
+    Returns:
+        The candidate date, or ``None`` when neither the Friday nor the
+        Thursday is an NYSE session. The date may or may not be listed.
+    """
+    friday = _third_friday(year, month)
+    if trading_sessions(friday, friday):
+        return friday
+    thursday = friday - timedelta(days=1)
+    if trading_sessions(thursday, thursday):
+        return thursday
+    return None
 
 
 def _listed_monthly(year: int, month: int, listed: set[date]) -> date | None:
     """Return the monthly expiration when it is in the listed set.
 
-    The monthly is the third Friday. When that Friday is not an NYSE session,
-    it is the Thursday before, and only if that Thursday is listed.
+    The candidate comes from ``_monthly_candidate``. A holiday-shifted Thursday
+    is kept only when that Thursday is already listed.
 
     Args:
         year: Calendar year.
@@ -762,14 +894,8 @@ def _listed_monthly(year: int, month: int, listed: set[date]) -> date | None:
     Returns:
         The listed monthly, or ``None`` when the candidate is not listed.
     """
-    friday = _third_friday(year, month)
-    if trading_sessions(friday, friday):
-        candidate = friday
-    else:
-        candidate = friday - timedelta(days=1)
-        if not trading_sessions(candidate, candidate):
-            return None
-    if candidate in listed:
+    candidate = _monthly_candidate(year, month)
+    if candidate is not None and candidate in listed:
         return candidate
     return None
 

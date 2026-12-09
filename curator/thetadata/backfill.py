@@ -36,7 +36,7 @@ from curator.thetadata.config import (
 from curator.thetadata.jobs import PlanJob
 from curator.thetadata.limits import backfill_lock
 from curator.thetadata.mapping import LoadError, PendingFact
-from curator.thetadata.planner import load_spxw_expirations, parse_datasets, run_plan
+from curator.thetadata.planner import load_spxw_expirations, parse_datasets, run_plan, validate_selection_bounds
 from curator.thetadata.progress import (
     DONE,
     EMPTY,
@@ -604,7 +604,7 @@ async def run_backfill(
 
     Raises:
         LoadError: The request cannot be run.
-        PlanRangeError: The dates, datasets, or DTE cap are not usable.
+        PlanRangeError: The dates, datasets, DTE cap, or VS3D windows are not usable.
         PlanFloorError: The range ends before 2022-05-16.
         ProgressError: ``order`` is not ``newest`` or ``oldest``.
     """
@@ -614,6 +614,7 @@ async def run_backfill(
         raise LoadError("database URL is required")
     effective_start, effective_end, sessions_loaded, sessions_full = session_span(start, end)
     selected = parse_datasets(datasets)
+    validate_selection_bounds(max_dte, near_dte, weekly_dte, standard_dte, roll_in_dte)
     if queue is None and database_url is None:
         queue = MemoryProgressStore()
     lock = lock_path or Path("/tmp/curator-theta.lock")
