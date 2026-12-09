@@ -13,8 +13,10 @@ import re
 from collections.abc import Iterator, Sequence
 from datetime import date, datetime, timezone
 from pathlib import Path
+from typing import cast
 
 import pytest
+from sqlalchemy.engine import Connection
 from typer.testing import CliRunner
 
 from curator.data_pipeline.main import app
@@ -26,9 +28,14 @@ from curator.thetadata.nightly import run_nightly
 from curator.thetadata.planner import run_plan
 from curator.thetadata.progress import (
     DONE,
+    EMPTY,
+    FAILED,
     ORDER_NEWEST,
     ORDER_OLDEST,
+    RUNNING,
+    PostgresProgressStore,
     ProgressError,
+    RangeCensus,
     claim_sql,
 )
 from curator.thetadata.progress import MemoryProgressStore as ProgressStore
@@ -38,6 +45,8 @@ from curator.thetadata.workers.load import JobOutcome
 JAN2 = date(2024, 1, 2)
 JAN3 = date(2024, 1, 3)
 JAN4 = date(2024, 1, 4)
+JAN5 = date(2024, 1, 5)
+JAN8 = date(2024, 1, 8)
 NEAR = date(2024, 1, 5)
 FAR = date(2024, 1, 19)
 QUOTES = ("quotes",)
@@ -468,3 +477,251 @@ def test_nightly_keeps_the_oldest_walk(tmp_path: Path, monkeypatch: pytest.Monke
 
     asyncio.run(_once())
     assert captured == [ORDER_OLDEST]
+
+
+class _CensusCounter(ProgressStore):
+    """Memory queue that counts range scans during a backfill."""
+
+    def __init__(self) -> None:
+        """Start both counters at zero."""
+        super().__init__()
+        self.census_calls = 0
+        self.unfinished_calls = 0
+
+    def census(self, *, start: date, end: date, datasets: Sequence[str]) -> RangeCensus:
+        """Count one status scan and delegate.
+
+        Args:
+            start: First session date, inclusive.
+            end: Last session date, inclusive.
+            datasets: Datasets to count.
+
+        Returns:
+            The underlying census.
+        """
+        self.census_calls += 1
+        return super().census(start=start, end=end, datasets=datasets)
+
+    def unfinished_dates(self, *, start: date, end: date, datasets: Sequence[str]) -> frozenset[date]:
+        """Count one unfinished-date lookup and delegate.
+
+        Args:
+            start: First session date, inclusive.
+            end: Last session date, inclusive.
+            datasets: Datasets to inspect.
+
+        Returns:
+            Session dates that still have pending, running, or failed rows.
+        """
+        self.unfinished_calls += 1
+        return super().unfinished_dates(start=start, end=end, datasets=datasets)
+
+
+def test_unfinished_dates_keeps_pending_running_and_failed() -> None:
+    """Done and empty sessions are absent. Pending, running, and failed stay."""
+    store = ProgressStore()
+    run_plan([FAR], JAN2, JAN8, datasets=list(QUOTES), queue=store, materialize=False)
+    by_day = {job.trade_date: job for job in store.pending_jobs(start=JAN2, end=JAN8, datasets=list(QUOTES))}
+    store.mark(by_day[JAN3], RUNNING, 0)
+    store.mark(by_day[JAN4], FAILED, 0)
+    store.mark(by_day[JAN5], DONE, 1)
+    store.mark(by_day[JAN8], EMPTY, 0)
+    found = store.unfinished_dates(start=JAN2, end=JAN8, datasets=list(QUOTES))
+    assert found == frozenset({JAN2, JAN3, JAN4})
+    narrowed = store.unfinished_dates(start=JAN4, end=JAN5, datasets=list(QUOTES))
+    assert narrowed == frozenset({JAN4})
+    with pytest.raises(ProgressError):
+        store.unfinished_dates(start=JAN2, end=JAN8, datasets=["not-a-dataset"])
+
+
+def test_unfinished_dates_sql_is_one_distinct_select() -> None:
+    """Postgres lists unfinished sessions in one ``SELECT DISTINCT``."""
+    from curator.thetadata.progress import unfinished_dates_sql
+
+    sql = " ".join(unfinished_dates_sql(["quotes", "eod"]).lower().split())
+    assert 'select distinct "date" as trade_date' in sql
+    assert "between :start and :end" in sql
+    assert "status in ('pending', 'running', 'failed')" in sql
+    assert "done" not in sql
+    assert "empty" not in sql
+    assert "://" not in sql
+    with pytest.raises(ProgressError) as caught:
+        unfinished_dates_sql(["date; select"])
+    assert "select" not in str(caught.value).lower()
+
+
+class _ClaimRows:
+    """Mappings result that keeps the order it was given."""
+
+    def __init__(self, rows: list[dict[str, object]]) -> None:
+        """Store the rows ``RETURNING`` will hand back.
+
+        Args:
+            rows: Claim rows in an order that does not match ``ORDER BY``.
+        """
+        self._rows = rows
+
+    def mappings(self) -> _ClaimRows:
+        """Return this result.
+
+        Returns:
+            This object.
+        """
+        return self
+
+    def all(self) -> list[dict[str, object]]:
+        """Return the rows in the stored order.
+
+        Returns:
+            A copy of the stored rows.
+        """
+        return list(self._rows)
+
+
+class _ClaimConnection:
+    """Connection whose claim result ignores the statement's ``ORDER BY``."""
+
+    def __init__(self, rows: list[dict[str, object]]) -> None:
+        """Store the rows every execute returns.
+
+        Args:
+            rows: Scrambled claim rows.
+        """
+        self._rows = rows
+
+    def execute(self, statement: object, params: object = None) -> _ClaimRows:
+        """Return the scrambled rows.
+
+        Args:
+            statement: Claim SQL. Unused.
+            params: Bound parameters. Unused.
+
+        Returns:
+            A result in the stored order.
+        """
+        del statement, params
+        return _ClaimRows(self._rows)
+
+
+def _scrambled_claim_rows() -> list[dict[str, object]]:
+    """Return four claim rows in an order that is neither newest nor oldest.
+
+    Returns:
+        Rows shaped like ``PostgresProgressStore.claim`` reads them.
+    """
+    return [
+        {"dataset": "eod", "trade_date": date(2022, 5, 16), "expiration": date(2022, 5, 20), "interval_s": None},
+        {"dataset": "quotes", "trade_date": date(2022, 5, 18), "expiration": date(2022, 6, 17), "interval_s": 60},
+        {"dataset": "quotes", "trade_date": date(2022, 5, 16), "expiration": date(2022, 6, 17), "interval_s": 60},
+        {"dataset": "eod", "trade_date": date(2022, 5, 18), "expiration": date(2022, 5, 20), "interval_s": None},
+    ]
+
+
+def test_postgres_claim_sorts_returning_rows() -> None:
+    """Claim order follows the requested key even when ``RETURNING`` does not."""
+    rows = _scrambled_claim_rows()
+    newest = PostgresProgressStore(cast(Connection, _ClaimConnection(rows)))
+    keys = _keys(newest.claim(10))
+    assert keys == sorted(keys, reverse=True)
+    oldest = PostgresProgressStore(cast(Connection, _ClaimConnection(rows)))
+    old_keys = _keys(oldest.claim(10, order=ORDER_OLDEST))
+    assert old_keys == sorted(old_keys)
+    assert old_keys == list(reversed(keys))
+
+
+def test_resume_skips_finished_sessions_without_loads_or_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A done newest session and an empty middle session are not loaded or rewritten.
+
+    2024-01-05 is done and 2024-01-04 is empty. 2024-01-03 and 2024-01-02 were
+    never planned. Those two drain newest first. The finished sessions add no
+    loads and no queue writes, and the skip reads unfinished dates once instead
+    of scanning every row once per finished day.
+    """
+    seen: list[PlanJob] = []
+    queue = _CensusCounter()
+    run_plan([NEAR, FAR], JAN4, JAN5, datasets=list(QUOTES), queue=queue, materialize=False)
+    for job in queue.pending_jobs(start=JAN4, end=JAN5, datasets=list(QUOTES)):
+        if job.trade_date == JAN5:
+            queue.mark(job, DONE, 1)
+        else:
+            queue.mark(job, EMPTY, 0)
+    writes_before = queue.writes
+    at_first: list[int] = []
+
+    async def _expirations(client: object) -> list[date]:
+        """Return the two synthetic expirations.
+
+        Args:
+            client: Unused stand-in client.
+
+        Returns:
+            The near and far expirations.
+        """
+        del client
+        return [NEAR, FAR]
+
+    async def _finish(
+        client: object,
+        job: PlanJob,
+        strike_range: int | None,
+        batch_size: int,
+        persist: object,
+    ) -> JobOutcome:
+        """Record one claimed job and mark it done without a request.
+
+        Args:
+            client: Unused stand-in client.
+            job: Claimed job.
+            strike_range: Unused window.
+            batch_size: Unused batch size.
+            persist: Unused writer.
+
+        Returns:
+            A done outcome with one row.
+        """
+        del client, strike_range, batch_size, persist
+        if not seen:
+            at_first.append(queue.writes)
+        seen.append(job)
+        return JobOutcome(
+            dataset=job.dataset,
+            trade_date=job.trade_date,
+            expiration=job.expiration,
+            interval_s=job.interval_s,
+            status=DONE,
+            row_count=1,
+            requests=1,
+        )
+
+    monkeypatch.setattr(backfill_mod, "ThetaDataClient", _Client)
+    monkeypatch.setattr(backfill_mod, "load_spxw_expirations", _expirations)
+    monkeypatch.setattr(backfill_mod, "load_one", _finish)
+    report = asyncio.run(
+        backfill_mod.run_backfill(
+            start=JAN2,
+            end=JAN5,
+            api_base_url="http://127.0.0.1:9/v3",
+            database_url=None,
+            datasets=list(QUOTES),
+            lock_path=tmp_path / "skip-finished.lock",
+            queue=queue,
+            use_pool=False,
+            writer=_writer,
+            order=ORDER_NEWEST,
+        )
+    )
+    assert report.jobs_failed == 0
+    assert _keys(seen) == [
+        (JAN3, FAR, "quotes"),
+        (JAN3, NEAR, "quotes"),
+        (JAN2, FAR, "quotes"),
+        (JAN2, NEAR, "quotes"),
+    ]
+    assert at_first == [writes_before + 2]
+    assert queue.writes - writes_before == 8
+    assert queue.unfinished_calls == 1
+    assert queue.census_calls == 1
+    finished = queue.census(start=JAN4, end=JAN5, datasets=list(QUOTES))
+    assert (finished.done, finished.empty, finished.pending, finished.running, finished.failed) == (2, 2, 0, 0, 0)

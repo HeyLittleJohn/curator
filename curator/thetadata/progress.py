@@ -11,9 +11,13 @@ order is the newest session first: ``date DESC, expiration DESC, dataset
 DESC``. That is a backward scan of ``ix_progress_claim``. ``oldest`` is
 ``date, expiration, dataset`` ascending. Within one session, newest takes the
 later expiration first and then the dataset name descending (``quotes``,
-``open_interest``, ``ohlc``, ``greeks_first_order``, ``eod``). The in-memory
-store uses one lock around the same transition for tests and for a plan that
-has no database URL. CI does not open Postgres.
+``open_interest``, ``ohlc``, ``greeks_first_order``, ``eod``). Postgres does
+not keep that ``ORDER BY`` in ``RETURNING``, so the store sorts the claimed
+jobs by ``(trade_date, expiration, dataset)`` after the statement.
+``unfinished_dates`` is one ``SELECT DISTINCT`` of sessions that still have a
+pending, running, or failed row. The in-memory store uses one lock around the
+same transitions for tests and for a plan that has no database URL. CI does
+not open Postgres.
 """
 
 from __future__ import annotations
@@ -227,6 +231,20 @@ class ProgressQueue(Protocol):
         """
         ...
 
+    def unfinished_dates(self, *, start: date, end: date, datasets: Sequence[str]) -> frozenset[date]:
+        """Return sessions that still have pending, running, or failed rows.
+
+        Args:
+            start: First session date, inclusive.
+            end: Last session date, inclusive.
+            datasets: Datasets to inspect.
+
+        Returns:
+            Session dates with at least one open row. Done and empty do not
+            qualify. A session with no rows is absent.
+        """
+        ...
+
     def mark(self, job: PlanJob, status: str, row_count: int) -> None:
         """Set the status and row count of an existing job.
 
@@ -423,6 +441,44 @@ def parse_claim_order(order: str) -> str:
     if chosen not in CLAIM_ORDERS:
         raise ProgressError("claim order must be newest or oldest")
     return chosen
+
+
+def _claimed_sort_key(job: PlanJob) -> tuple[date, date, str]:
+    """Return the claim order key.
+
+    Args:
+        job: Claimed job.
+
+    Returns:
+        ``(trade_date, expiration, dataset)``. Newest sorts this reversed.
+    """
+    return (job.trade_date, job.expiration, job.dataset)
+
+
+def unfinished_dates_sql(datasets: Sequence[str]) -> str:
+    """Return one ``SELECT DISTINCT`` of sessions that are not finished.
+
+    Args:
+        datasets: Dataset names. Unknown names are rejected before they can
+            be inlined.
+
+    Returns:
+        SQL that binds ``:start`` and ``:end`` and returns ``trade_date``.
+        A date is included when any requested dataset is pending, running, or
+        failed. Done and empty are absent.
+
+    Raises:
+        ProgressError: A dataset name is unknown. The message does not include
+            the value.
+    """
+    names = _check_datasets(datasets)
+    return f"""
+SELECT DISTINCT "date" AS trade_date
+FROM {_SCHEMA}.progress
+WHERE "date" BETWEEN :start AND :end
+  AND {_dataset_in(names)}
+  AND status IN ('{PENDING}', '{RUNNING}', '{FAILED}')
+"""
 
 
 def _claim_order_sql(order: str) -> str:
@@ -746,6 +802,33 @@ class MemoryProgressStore:
                 found[row.dataset].add(row.trade_date)
         return {name: frozenset(days) for name, days in found.items()}
 
+    def unfinished_dates(self, *, start: date, end: date, datasets: Sequence[str]) -> frozenset[date]:
+        """Return sessions that still have pending, running, or failed rows.
+
+        Args:
+            start: First session date, inclusive.
+            end: Last session date, inclusive.
+            datasets: Datasets to inspect.
+
+        Returns:
+            Session dates with at least one open row. Done and empty do not
+            qualify. A session with no rows is absent.
+
+        Raises:
+            ProgressError: A dataset name is unknown.
+        """
+        allowed = frozenset(_check_datasets(datasets))
+        open_status = frozenset({PENDING, RUNNING, FAILED})
+        found: set[date] = set()
+        with self._lock:
+            for row in self._rows.values():
+                if row.dataset not in allowed or row.trade_date < start or row.trade_date > end:
+                    continue
+                if row.status not in open_status:
+                    continue
+                found.add(row.trade_date)
+        return frozenset(found)
+
     def mark(self, job: PlanJob, status: str, row_count: int) -> None:
         """Set the status and row count of an existing job.
 
@@ -1032,7 +1115,9 @@ class PostgresProgressStore:
             order: ``newest`` (default) or ``oldest``.
 
         Returns:
-            The claimed jobs, in the requested order.
+            The claimed jobs, sorted by ``(trade_date, expiration, dataset)``.
+            ``newest`` reverses that key. ``RETURNING`` does not keep the
+            ``ORDER BY`` of the picked rows, so the sort is applied here.
 
         Raises:
             ProgressError: ``limit`` is below 1, a dataset name is unknown, or
@@ -1049,7 +1134,9 @@ class PostgresProgressStore:
             params["end"] = end
         statement = claim_sql(start=start, end=end, datasets=names, order=chosen)
         rows = self._connection.execute(text(statement), params).mappings().all()
-        return [_job_from_row(row["dataset"], row["trade_date"], row["expiration"], row["interval_s"]) for row in rows]
+        jobs = [_job_from_row(row["dataset"], row["trade_date"], row["expiration"], row["interval_s"]) for row in rows]
+        jobs.sort(key=_claimed_sort_key, reverse=chosen == ORDER_NEWEST)
+        return jobs
 
     def census(self, *, start: date, end: date, datasets: Sequence[str]) -> RangeCensus:
         """Count rows in a session range by status.
@@ -1112,6 +1199,25 @@ class PostgresProgressStore:
         for row in rows:
             found[str(row["dataset"])].add(_as_date(row["trade_date"]))
         return {name: frozenset(days) for name, days in found.items()}
+
+    def unfinished_dates(self, *, start: date, end: date, datasets: Sequence[str]) -> frozenset[date]:
+        """Return sessions that still have pending, running, or failed rows.
+
+        Args:
+            start: First session date, inclusive.
+            end: Last session date, inclusive.
+            datasets: Datasets to inspect.
+
+        Returns:
+            Session dates with at least one open row. Done and empty do not
+            qualify. A session with no rows is absent.
+
+        Raises:
+            ProgressError: A dataset name is unknown.
+        """
+        statement = unfinished_dates_sql(datasets)
+        rows = self._connection.execute(text(statement), {"start": start, "end": end}).mappings()
+        return frozenset(_as_date(row["trade_date"]) for row in rows)
 
     def mark(self, job: PlanJob, status: str, row_count: int) -> None:
         """Set the status and row count of an existing job.
