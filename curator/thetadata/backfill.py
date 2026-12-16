@@ -8,20 +8,24 @@ then plans and drains one session at a time. The default walk is newest
 session first, so a full range from 2022-05-16 is not queued before the latest
 session downloads. ``oldest`` walks forward. Claiming is ``FOR UPDATE SKIP
 LOCKED`` ordered by session date, so a claim that spans dates cannot take an
-older session while a newer one is still pending. Workers stream and upsert.
-The parent holds the machine lock for the whole run so a second backfill
-cannot open its own request semaphore. The default pool is 4 processes, the
-same cap as the account-wide HTTP semaphore.
+older session while a newer one is still pending. The parent keeps one job in
+flight per worker and claims the next as soon as a worker finishes, instead of
+waiting for every job in a claimed batch. Workers stream and upsert. The
+parent holds the machine lock for the whole run so a second backfill cannot
+open its own request semaphore. The default pool is 4 processes, the same cap
+as the account-wide HTTP semaphore.
 """
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import date, datetime, timezone
 from pathlib import Path
 
 from aiomultiprocess import Pool
+from sqlalchemy.engine import Engine
 
 from curator.thetadata.calendar import trading_sessions
 from curator.thetadata.client.http import ThetaDataClient
@@ -46,8 +50,10 @@ from curator.thetadata.progress import (
     STALE_RUNNING_AFTER,
     MemoryProgressStore,
     ProgressQueue,
+    open_progress_engine,
     open_progress_store,
     parse_claim_order,
+    progress_transaction,
 )
 from curator.thetadata.report import (
     LoadReport,
@@ -58,7 +64,7 @@ from curator.thetadata.report import (
 from curator.thetadata.upsert import open_engine, write_batch
 from curator.thetadata.window import DEFAULT_STRIKE_RANGE
 from curator.thetadata.workers.load import JobOutcome, load_one, load_plan_job, safe_error
-from curator.thetadata.workers.pool import theta_pool_kwargs
+from curator.thetadata.workers.pool import IdleFirst, theta_pool_kwargs
 
 ProcessBatch = Callable[[Sequence[PlanJob]], Awaitable[Sequence[JobOutcome]]]
 
@@ -124,18 +130,29 @@ def _range_finished(store: ProgressQueue, start: date, end: date, datasets: Sequ
 
 
 @contextmanager
-def _open_queue(database_url: str | None, queue: ProgressQueue | None) -> Generator[ProgressQueue, None, None]:
-    """Yield the caller's queue, or a short postgres transaction.
+def _open_queue(
+    database_url: str | None,
+    queue: ProgressQueue | None,
+    engine: Engine | None = None,
+) -> Generator[ProgressQueue, None, None]:
+    """Yield the caller's queue, or a short transaction on the run's engine.
 
     Args:
-        database_url: Postgres URL. Ignored when ``queue`` is set. Not logged.
+        database_url: Postgres URL. Ignored when ``queue`` or ``engine`` is set.
+            Not logged.
         queue: Queue reused across the run. ``None`` opens postgres.
+        engine: Progress engine for this run. When set, each call opens one
+            transaction and does not create or dispose an engine.
 
     Yields:
         A progress queue. A postgres queue commits when the block exits.
     """
     if queue is not None:
         yield queue
+        return
+    if engine is not None:
+        with progress_transaction(engine) as store:
+            yield store
         return
     with open_progress_store(database_url) as store:
         yield store
@@ -231,6 +248,121 @@ def _day_needs_work(
     return any(day not in covered[name] for name in datasets)
 
 
+def _take_jobs(
+    database_url: str | None,
+    queue: ProgressQueue | None,
+    engine: Engine | None,
+    count: int,
+    start: date,
+    end: date,
+    datasets: Sequence[str],
+    order: str,
+) -> list[PlanJob]:
+    """Claim up to ``count`` jobs and commit that they are running.
+
+    Args:
+        database_url: Postgres URL when ``queue`` and ``engine`` are unset.
+        queue: Progress queue for this run.
+        engine: Run-scoped progress engine.
+        count: Maximum jobs to claim.
+        start: First session date, inclusive.
+        end: Last session date, inclusive.
+        datasets: Datasets to claim.
+        order: ``newest`` or ``oldest``.
+
+    Returns:
+        The claimed jobs. Empty when nothing pending is left in the window.
+    """
+    with _open_queue(database_url, queue, engine) as store:
+        return store.claim(count, start=start, end=end, datasets=datasets, order=order)
+
+
+def _record_outcome(
+    database_url: str | None,
+    queue: ProgressQueue | None,
+    engine: Engine | None,
+    outcome: JobOutcome,
+) -> None:
+    """Mark one finished job and commit it.
+
+    Args:
+        database_url: Postgres URL when ``queue`` and ``engine`` are unset.
+        queue: Progress queue for this run.
+        engine: Run-scoped progress engine.
+        outcome: Worker result, including a scrubbed failure reason.
+
+    Returns:
+        None.
+    """
+    with _open_queue(database_url, queue, engine) as store:
+        store.mark(outcome.as_job(), outcome.status, outcome.row_count, error=outcome.error)
+
+
+async def _run_claimed(job: PlanJob, process: ProcessBatch) -> JobOutcome:
+    """Run one claimed job.
+
+    The batch helper still accepts a sequence so existing callers can pass a
+    list. The claim loop only ever puts one job in that list, so a finished
+    worker is not held behind the rest of a batch.
+
+    Args:
+        job: Job already marked running.
+        process: Runs the one-job batch.
+
+    Returns:
+        The worker outcome, or a failed outcome when the worker raises or
+        returns something other than one result.
+    """
+    try:
+        finished = list(await process((job,)))
+    except Exception as exc:
+        return _failed(job, safe_error(exc))
+    if len(finished) != 1:
+        return _failed(job, "worker returned no outcome")
+    return finished[0]
+
+
+def _start_claimed(
+    inflight: dict[asyncio.Task[JobOutcome], PlanJob],
+    jobs: Sequence[PlanJob],
+    process: ProcessBatch,
+) -> None:
+    """Schedule one task per claimed job.
+
+    Args:
+        inflight: Tasks that have not been marked yet. Updated in place.
+        jobs: Jobs already marked running.
+        process: Runs one job.
+
+    Returns:
+        None.
+    """
+    for job in jobs:
+        inflight[asyncio.create_task(_run_claimed(job, process))] = job
+
+
+async def _stop_claimed(inflight: dict[asyncio.Task[JobOutcome], PlanJob]) -> None:
+    """Cancel claims that have not finished.
+
+    A job that is still running when the parent stops stays ``running``. The
+    next backfill returns it to pending after the stale window. Marking it
+    failed here would hide a write the worker may already have committed.
+    Tasks that already have an outcome are left for the caller to mark.
+
+    Args:
+        inflight: Unmarked tasks. Cancellation is requested for those that
+            are still running.
+
+    Returns:
+        None.
+    """
+    running = [task for task in inflight if not task.done()]
+    for task in running:
+        task.cancel()
+    if running:
+        await asyncio.gather(*running, return_exceptions=True)
+
+
 async def _claim_loop(
     *,
     database_url: str | None,
@@ -241,8 +373,15 @@ async def _claim_loop(
     limit: int,
     process: ProcessBatch,
     order: str,
+    engine: Engine | None = None,
 ) -> list[JobOutcome]:
-    """Claim pending jobs and mark each outcome.
+    """Claim pending jobs and mark each outcome as soon as it finishes.
+
+    Up to ``limit`` jobs run at once. When one finishes it is marked, then
+    one more job is claimed. Workers do not wait for the slowest job in a
+    previously claimed group. Claiming stays in this process, under the
+    machine lock, so a second backfill cannot take rows or open its own
+    request cap.
 
     Args:
         database_url: Postgres URL when ``queue`` is not an in-memory store.
@@ -250,30 +389,70 @@ async def _claim_loop(
         start: First session date, inclusive.
         end: Last session date, inclusive.
         datasets: Datasets to claim.
-        limit: Jobs to claim at once.
-        process: Runs one claimed batch.
+        limit: Maximum jobs in flight. Also the first claim size.
+        process: Runs one claimed job. The list it receives has one job.
         order: ``newest`` or ``oldest``.
+        engine: Progress engine for this run. ``None`` opens a short-lived
+            engine per claim and mark, which tests do when they pass a queue.
 
     Returns:
-        Outcomes in claim order.
+        Outcomes in the order they were marked.
     """
     outcomes: list[JobOutcome] = []
-    while True:
-        with _open_queue(database_url, queue) as store:
-            claimed = store.claim(limit, start=start, end=end, datasets=datasets, order=order)
-        if not claimed:
-            break
-        try:
-            finished = list(await process(claimed))
-        except Exception as exc:
-            finished = [_failed(job, safe_error(exc)) for job in claimed]
-        if len(finished) != len(claimed):
-            finished = [_failed(job, "worker returned no outcome") for job in claimed]
-        with _open_queue(database_url, queue) as store:
-            for outcome in finished:
-                store.mark(outcome.as_job(), outcome.status, outcome.row_count, error=outcome.error)
-        outcomes.extend(finished)
+    inflight: dict[asyncio.Task[JobOutcome], PlanJob] = {}
+    try:
+        _start_claimed(
+            inflight,
+            _take_jobs(database_url, queue, engine, limit, start, end, datasets, order),
+            process,
+        )
+        while inflight:
+            done, _pending = await asyncio.wait(tuple(inflight), return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                inflight.pop(task)
+                outcome = task.result()
+                _record_outcome(database_url, queue, engine, outcome)
+                outcomes.append(outcome)
+            free = limit - len(inflight)
+            if free > 0:
+                _start_claimed(
+                    inflight,
+                    _take_jobs(database_url, queue, engine, free, start, end, datasets, order),
+                    process,
+                )
+    finally:
+        await _stop_claimed(inflight)
+        _mark_finished(inflight, database_url, queue, engine)
     return outcomes
+
+
+def _mark_finished(
+    inflight: dict[asyncio.Task[JobOutcome], PlanJob],
+    database_url: str | None,
+    queue: ProgressQueue | None,
+    engine: Engine | None,
+) -> None:
+    """Mark claims that finished before the loop stopped.
+
+    Args:
+        inflight: Tasks not yet marked. A task that was cancelled or that is
+            still running is left ``running`` for the stale reset.
+        database_url: Postgres URL when ``queue`` and ``engine`` are unset.
+        queue: Progress queue for this run.
+        engine: Run-scoped progress engine.
+
+    Returns:
+        None. A mark that fails is skipped so shutdown can release the rest.
+    """
+    for task in inflight:
+        if task.cancelled() or not task.done():
+            continue
+        try:
+            if task.exception() is not None:
+                continue
+            _record_outcome(database_url, queue, engine, task.result())
+        except Exception:
+            continue
 
 
 async def _drain_sessions(
@@ -292,6 +471,7 @@ async def _drain_sessions(
     roll_in_dte: int,
     limit: int,
     process: ProcessBatch,
+    engine: Engine | None,
 ) -> list[JobOutcome]:
     """Plan and drain one session before starting the next.
 
@@ -309,24 +489,25 @@ async def _drain_sessions(
         weekly_dte: VS3D weekly window.
         standard_dte: VS3D standard window.
         roll_in_dte: VS3D roll-in window.
-        limit: Jobs to claim at once.
-        process: Runs one claimed batch.
+        limit: Maximum jobs in flight.
+        process: Runs one claimed job.
+        engine: Progress engine for this run, or ``None`` when ``queue`` is set.
 
     Returns:
-        Outcomes in claim order. With ``newest``, every job for a later
-        session is claimed and marked before an earlier session is planned.
+        Outcomes in the order they were marked. With ``newest``, every job for
+        a later session is claimed and marked before an earlier session is planned.
     """
     days = _ordered_sessions(effective_start, effective_end, order)
     if not days:
         return []
-    with _open_queue(database_url, queue) as store:
+    with _open_queue(database_url, queue, engine) as store:
         covered = store.covered_dates(start=effective_start, end=effective_end, datasets=datasets)
         unfinished = store.unfinished_dates(start=effective_start, end=effective_end, datasets=datasets)
     outcomes: list[JobOutcome] = []
     for day in days:
         if not _day_needs_work(day, datasets, covered, unfinished):
             continue
-        with _open_queue(database_url, queue) as store:
+        with _open_queue(database_url, queue, engine) as store:
             run_plan(
                 expirations,
                 day,
@@ -350,6 +531,7 @@ async def _drain_sessions(
             limit=limit,
             process=process,
             order=order,
+            engine=engine,
         )
         outcomes.extend(finished)
     return outcomes
@@ -373,8 +555,13 @@ async def _execute_pool(
     batch_size: int,
     worker_count: int,
     order: str,
+    engine: Engine | None,
 ) -> list[JobOutcome]:
     """Claim jobs into the aiomultiprocess pool, one session at a time.
+
+    Each worker runs one job. When it finishes, the parent marks that job and
+    claims another onto the worker that just became free. The account-wide
+    request semaphore is still the one installed by the pool.
 
     Args:
         database_url: Postgres URL passed to each worker. Not logged.
@@ -391,16 +578,20 @@ async def _execute_pool(
         roll_in_dte: VS3D roll-in window.
         strike_range: Strike window width.
         batch_size: Insert batch size.
-        worker_count: Worker processes. Also the claim batch size.
+        worker_count: Worker processes. Also the maximum number of jobs in flight.
         order: ``newest`` or ``oldest``.
+        engine: Progress engine for this run.
 
     Returns:
         One outcome per claimed job.
     """
-    async with Pool(**theta_pool_kwargs(worker_count)) as pool:
+    async with Pool(**theta_pool_kwargs(worker_count, scheduler=IdleFirst())) as pool:
 
         async def process(batch: Sequence[PlanJob]) -> list[JobOutcome]:
-            """Run a claimed batch on the pool.
+            """Run each claimed job on the pool.
+
+            The claim loop passes one job. ``apply`` places that job on the
+            worker queue with the least work in flight.
 
             Args:
                 batch: Jobs already marked running.
@@ -408,8 +599,15 @@ async def _execute_pool(
             Returns:
                 Worker outcomes, in batch order.
             """
-            payloads = [(job, api_base_url, database_url, strike_range, batch_size) for job in batch]
-            return list(await pool.starmap(load_plan_job, payloads))
+            outcomes: list[JobOutcome] = []
+            for job in batch:
+                outcomes.append(
+                    await pool.apply(
+                        load_plan_job,
+                        (job, api_base_url, database_url, strike_range, batch_size),
+                    )
+                )
+            return outcomes
 
         return await _drain_sessions(
             expirations=expirations,
@@ -426,6 +624,7 @@ async def _execute_pool(
             roll_in_dte=roll_in_dte,
             limit=worker_count,
             process=process,
+            engine=engine,
         )
 
 
@@ -447,6 +646,7 @@ async def _execute_inline(
     batch_size: int,
     writer: Callable[[PlanJob, Sequence[PendingFact]], int] | None,
     order: str,
+    progress_engine: Engine | None,
 ) -> list[JobOutcome]:
     """Claim jobs and load them on the parent's event loop.
 
@@ -467,6 +667,8 @@ async def _execute_inline(
         batch_size: Insert batch size.
         writer: In-process sink. ``None`` writes to postgres.
         order: ``newest`` or ``oldest``.
+        progress_engine: Progress engine for this run. Separate from the
+            upsert engine opened below.
 
     Returns:
         One outcome per claimed job.
@@ -520,6 +722,7 @@ async def _execute_inline(
             roll_in_dte=roll_in_dte,
             limit=1,
             process=process,
+            engine=progress_engine,
         )
     finally:
         if engine is not None:
@@ -701,53 +904,59 @@ async def _load(
     Returns:
         Outcomes, and 1 when the expiration list was requested, otherwise 0.
     """
-    stale_before = datetime.now(timezone.utc) - STALE_RUNNING_AFTER
-    with _open_queue(database_url, queue) as store:
-        store.reset_stale(stale_before, start=effective_start, end=effective_end, datasets=datasets)
-        finished = _range_finished(store, effective_start, effective_end, datasets)
-    if finished:
-        return [], 0
-    async with ThetaDataClient(_client_settings(api_base_url)) as client:
-        expirations = await load_spxw_expirations(client)
-        if not use_pool:
-            outcomes = await _execute_inline(
-                client,
-                database_url=database_url,
-                queue=queue,
-                expirations=expirations,
-                effective_start=effective_start,
-                effective_end=effective_end,
-                datasets=datasets,
-                max_dte=max_dte,
-                near_dte=near_dte,
-                weekly_dte=weekly_dte,
-                standard_dte=standard_dte,
-                roll_in_dte=roll_in_dte,
-                strike_range=strike_range,
-                batch_size=batch_size,
-                writer=writer,
-                order=order,
-            )
-            return outcomes, 1
-    workers = _worker_count(worker_count)
-    if database_url is None:
-        raise LoadError("database URL is required")
-    outcomes = await _execute_pool(
-        database_url=database_url,
-        queue=queue,
-        api_base_url=api_base_url,
-        expirations=expirations,
-        effective_start=effective_start,
-        effective_end=effective_end,
-        datasets=datasets,
-        max_dte=max_dte,
-        near_dte=near_dte,
-        weekly_dte=weekly_dte,
-        standard_dte=standard_dte,
-        roll_in_dte=roll_in_dte,
-        strike_range=strike_range,
-        batch_size=batch_size,
-        worker_count=workers,
-        order=order,
-    )
-    return outcomes, 1
+    # A caller-supplied queue is the store. Opening an engine as well would
+    # connect even though every claim uses ``queue``.
+    engine_url = None if queue is not None else database_url
+    with open_progress_engine(engine_url) as progress_engine:
+        stale_before = datetime.now(timezone.utc) - STALE_RUNNING_AFTER
+        with _open_queue(database_url, queue, progress_engine) as store:
+            store.reset_stale(stale_before, start=effective_start, end=effective_end, datasets=datasets)
+            finished = _range_finished(store, effective_start, effective_end, datasets)
+        if finished:
+            return [], 0
+        async with ThetaDataClient(_client_settings(api_base_url)) as client:
+            expirations = await load_spxw_expirations(client)
+            if not use_pool:
+                outcomes = await _execute_inline(
+                    client,
+                    database_url=database_url,
+                    queue=queue,
+                    expirations=expirations,
+                    effective_start=effective_start,
+                    effective_end=effective_end,
+                    datasets=datasets,
+                    max_dte=max_dte,
+                    near_dte=near_dte,
+                    weekly_dte=weekly_dte,
+                    standard_dte=standard_dte,
+                    roll_in_dte=roll_in_dte,
+                    strike_range=strike_range,
+                    batch_size=batch_size,
+                    writer=writer,
+                    order=order,
+                    progress_engine=progress_engine,
+                )
+                return outcomes, 1
+        workers = _worker_count(worker_count)
+        if database_url is None:
+            raise LoadError("database URL is required")
+        outcomes = await _execute_pool(
+            database_url=database_url,
+            queue=queue,
+            api_base_url=api_base_url,
+            expirations=expirations,
+            effective_start=effective_start,
+            effective_end=effective_end,
+            datasets=datasets,
+            max_dte=max_dte,
+            near_dte=near_dte,
+            weekly_dte=weekly_dte,
+            standard_dte=standard_dte,
+            roll_in_dte=roll_in_dte,
+            strike_range=strike_range,
+            batch_size=batch_size,
+            worker_count=workers,
+            order=order,
+            engine=progress_engine,
+        )
+        return outcomes, 1
