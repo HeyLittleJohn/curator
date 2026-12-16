@@ -1,7 +1,10 @@
 """Count-only load report.
 
 Row counts are split by dataset and by bar tier (1-minute, 15-minute, or
-daily). Bytes are ``pg_total_relation_size`` for each theta data table.
+daily). The default source is ``theta.progress.row_count`` for done and failed
+jobs in the session range, so a load does not scan ``quotes``, ``ohlc``, or
+``greeks_first_order``. Exact fact-table counts are opt-in. Bytes are
+``pg_total_relation_size`` for each theta data table.
 Partitioned ``quotes`` includes its partitions. The projection multiplies the
 loaded range by the number of NYSE sessions from 2022-05-16 through the loaded
 end:
@@ -26,6 +29,7 @@ from curator.thetadata.calendar import trading_sessions
 from curator.thetadata.config import BACKFILL_START, INTERVAL_1M_SECONDS, INTERVAL_15M_SECONDS
 from curator.thetadata.jobs import DATASETS, DATASETS_DAILY, DATASETS_INTRADAY
 from curator.thetadata.planner import resolve_range
+from curator.thetadata.progress import DONE, FAILED
 from curator.thetadata.time import EASTERN
 from curator.thetadata.upsert import open_engine
 
@@ -47,7 +51,10 @@ class LoadReport:
     """Counts for one load. No row values and no connection string.
 
     Args:
-        rows: ``(dataset, tier)`` to stored row count for the loaded range.
+        rows: ``(dataset, tier)`` to row count for the loaded range. The default
+            is the sum of ``theta.progress.row_count`` for done and failed jobs.
+            Exact mode counts fact-table rows instead. A failed job contributes
+            the batches it committed before the error.
         relation_bytes: On-disk bytes per relation.
         sessions_loaded: NYSE sessions in the loaded range.
         sessions_full: NYSE sessions from 2022-05-16 through the loaded end.
@@ -136,13 +143,21 @@ def empty_bytes() -> dict[str, int]:
     return {name: 0 for name in RELATIONS}
 
 
-def read_storage(database_url: str, start: date, end: date) -> tuple[dict[tuple[str, str], int], dict[str, int]]:
-    """Read stored row counts and on-disk bytes.
+def read_storage(
+    database_url: str,
+    start: date,
+    end: date,
+    *,
+    exact: bool = False,
+) -> tuple[dict[tuple[str, str], int], dict[str, int]]:
+    """Read row counts and on-disk bytes.
 
     Args:
         database_url: Postgres URL. Not logged.
         start: First session date, inclusive.
         end: Last session date, inclusive.
+        exact: When true, count fact-table rows. The default sums
+            ``theta.progress`` and does not scan the fact tables.
 
     Returns:
         Row counts keyed by dataset and tier, and bytes keyed by relation.
@@ -150,11 +165,34 @@ def read_storage(database_url: str, start: date, end: date) -> tuple[dict[tuple[
     engine = open_engine(database_url)
     try:
         with engine.connect() as connection:
-            rows = _row_counts(connection, start, end)
-            sizes = _relation_bytes(connection)
-        return rows, sizes
+            return collect_storage(connection, start, end, exact=exact)
     finally:
         engine.dispose()
+
+
+def collect_storage(
+    connection: Connection,
+    start: date,
+    end: date,
+    *,
+    exact: bool = False,
+) -> tuple[dict[tuple[str, str], int], dict[str, int]]:
+    """Read row counts and on-disk bytes from an open connection.
+
+    Args:
+        connection: Open SQLAlchemy connection.
+        start: First session date, inclusive.
+        end: Last session date, inclusive.
+        exact: When true, count fact-table rows. The default sums progress.
+
+    Returns:
+        Row counts keyed by dataset and tier, and bytes keyed by relation.
+    """
+    if exact:
+        rows = _row_counts(connection, start, end)
+    else:
+        rows = _progress_row_counts(connection, start, end)
+    return rows, _relation_bytes(connection)
 
 
 def format_load_report(report: LoadReport) -> str:
@@ -251,8 +289,47 @@ def _bounds(start: date, end: date) -> tuple[datetime, datetime]:
     return start_ts, end_ts
 
 
+def _progress_row_counts(connection: Connection, start: date, end: date) -> dict[tuple[str, str], int]:
+    """Sum progress row counts for the session range.
+
+    Done jobs record the rows their last successful write stored. Failed jobs
+    record batches that were committed before the error. Pending, running, and
+    empty rows are omitted. This reads ``theta.progress`` only.
+
+    Args:
+        connection: Open SQLAlchemy connection.
+        start: First session date.
+        end: Last session date.
+
+    Returns:
+        Counts keyed by dataset and tier.
+    """
+    grouped = connection.execute(
+        text(
+            f"""
+            SELECT dataset, interval_s, COALESCE(SUM(row_count), 0) AS n
+            FROM theta.progress
+            WHERE "date" BETWEEN :start AND :end
+              AND status IN ('{DONE}', '{FAILED}')
+            GROUP BY dataset, interval_s
+            """
+        ),
+        {"start": start, "end": end},
+    )
+    counts: dict[tuple[str, str], int] = {}
+    for dataset, interval_s, count in grouped:
+        tier = tier_name(None if interval_s is None else int(interval_s))
+        key = (str(dataset), tier)
+        counts[key] = counts.get(key, 0) + int(count)
+    return counts
+
+
 def _row_counts(connection: Connection, start: date, end: date) -> dict[tuple[str, str], int]:
     """Count stored facts in the session range.
+
+    This scans the fact tables. Load and backfill use it only when exact
+    counts were requested. The primary keys lead with ``contract_id``, so a
+    ``ts`` or ``date`` predicate does not use them.
 
     Args:
         connection: Open SQLAlchemy connection.
