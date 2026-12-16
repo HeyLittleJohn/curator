@@ -18,8 +18,10 @@ import errno
 import fcntl
 import os
 import stat
+import time
 from collections.abc import AsyncGenerator, Generator
 from contextlib import asynccontextmanager, contextmanager
+from multiprocessing.sharedctypes import Synchronized
 from multiprocessing.synchronize import Semaphore as MpSemaphore
 from pathlib import Path
 
@@ -31,6 +33,7 @@ from curator.thetadata.exceptions import ThetaDataMachineLockError
 ACCOUNT_CONCURRENCY = OPTIONS_STANDARD_CONCURRENCY
 
 _request_slots: MpSemaphore | None = None
+_rate_limit_until: Synchronized[float] | None = None
 _lock_depth = 0
 _lock_file: int | None = None
 _lock_path: Path | None = None
@@ -58,13 +61,103 @@ def clamp_concurrency(limit: int) -> int:
 
 
 def reset_request_slots() -> None:
-    """Forget this process's handle to the shared request semaphore.
+    """Forget this process's handle to the shared request semaphore and cooldown.
 
-    Tests call this between cases. It does not change a semaphore other
-    processes are already using.
+    Tests call this between cases. It does not change a semaphore or cooldown
+    other processes are already using. The cooldown is cleared too so a rate
+    limit recorded in one test cannot delay the next.
     """
     global _request_slots
     _request_slots = None
+    reset_rate_limit_cooldown()
+
+
+def rate_limit_cooldown() -> Synchronized[float]:
+    """Return the shared wall-clock deadline for HTTP 429 cooldowns.
+
+    The first call creates a spawn-context value. Later calls in this process
+    reuse it. Workers receive the parent's value through the pool initializer
+    so every process waits out the same deadline.
+
+    Returns:
+        A shared double. Zero means no cooldown is in effect.
+    """
+    global _rate_limit_until
+    if _rate_limit_until is None:
+        _rate_limit_until = get_context().Value("d", 0.0)
+    return _rate_limit_until
+
+
+def install_rate_limit_cooldown(cooldown: Synchronized[float]) -> None:
+    """Install the parent's 429 cooldown inside a worker process.
+
+    Args:
+        cooldown: Shared deadline created in the parent and passed through
+            pool initargs. The value is a wall-clock timestamp from ``time.time``.
+    """
+    global _rate_limit_until
+    _rate_limit_until = cooldown
+
+
+def reset_rate_limit_cooldown() -> None:
+    """Forget this process's handle to the shared 429 cooldown.
+
+    Tests call this between cases. It does not change a deadline other
+    processes are already using.
+    """
+    global _rate_limit_until
+    _rate_limit_until = None
+
+
+def rate_limit_deadline() -> float:
+    """Return the shared 429 deadline as a wall-clock timestamp.
+
+    Returns:
+        Seconds since the epoch. Zero when this process has no cooldown.
+    """
+    if _rate_limit_until is None:
+        return 0.0
+    return float(_rate_limit_until.value)
+
+
+def rate_limit_wait() -> float:
+    """Return how long a new request should wait for the shared 429 cooldown.
+
+    Returns:
+        Seconds until the shared deadline. Zero when the deadline has passed
+        or no cooldown has been recorded.
+    """
+    remaining = rate_limit_deadline() - time.time()
+    if remaining <= 0:
+        return 0.0
+    return remaining
+
+
+def note_rate_limit(delay: float) -> float:
+    """Push the shared 429 deadline out by ``delay`` seconds.
+
+    A later note only extends the deadline. Workers that have not yet taken a
+    request slot wait until this timestamp. The caller still waits its own
+    retry delay; this stops the other workers from starting a new request
+    during that wait.
+
+    Args:
+        delay: Seconds to hold new requests. Zero or negative leaves the
+            current deadline unchanged.
+
+    Returns:
+        The shared deadline after the update, as a wall-clock timestamp.
+    """
+    if delay <= 0:
+        return rate_limit_deadline()
+    target = time.time() + delay
+    cooldown = rate_limit_cooldown()
+    with cooldown.get_lock():
+        current = float(cooldown.value)
+        if target > current:
+            cooldown.value = target
+            return target
+        return current
 
 
 def request_slots(limit: int | None = None) -> MpSemaphore:

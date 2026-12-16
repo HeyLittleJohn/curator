@@ -21,6 +21,7 @@ from sqlalchemy.engine import Engine
 
 from curator.thetadata.backfill import _claim_loop, run_backfill
 from curator.thetadata.client.http import ThetaDataClient
+from curator.thetadata.client.rows import ContractRow
 from curator.thetadata.config import DEFAULT_BATCH_SIZE, Settings
 from curator.thetadata.jobs import PlanJob
 from curator.thetadata.limits import ACCOUNT_CONCURRENCY, account_request_slot, request_slots, reset_request_slots
@@ -854,6 +855,43 @@ def test_run_backfill_opens_one_progress_engine(monkeypatch: pytest.MonkeyPatch,
         """
         return {}, report_empty_bytes()
 
+    async def _contracts(
+        _client: ThetaDataClient,
+        session_date: date,
+        symbol: str | None = None,
+        *,
+        request_type: str = "quote",
+        response_format: str = "csv",
+    ) -> AsyncIterator[ContractRow]:
+        """Report the one synthetic expiration without a socket.
+
+        Args:
+            _client: Unused client.
+            session_date: Session being planned. Not used.
+            symbol: Underlying filter. Not used.
+            request_type: Quote or trade. Not used.
+            response_format: Unused response format.
+
+        Yields:
+            One contract for 2024-01-05, so the session is still planned.
+        """
+        del _client, session_date, symbol, request_type, response_format
+        yield ContractRow(symbol="SPXW", expiration=date(2024, 1, 5), strike=Decimal("5000"), right="C")
+
+    def _cached(_client: ThetaDataClient, symbol: str, expiration: date) -> tuple[Decimal, ...]:
+        """Skip the strike list. The loader is replaced.
+
+        Args:
+            _client: Unused client.
+            symbol: Underlying. Not used.
+            expiration: Expiration. Not used.
+
+        Returns:
+            An empty chain.
+        """
+        del _client, symbol, expiration
+        return ()
+
     monkeypatch.setattr("curator.thetadata.progress._create_engine", _create)
     monkeypatch.setattr("curator.thetadata.progress.PostgresProgressStore", _store)
     partitions: list[tuple[date, date]] = []
@@ -876,6 +914,8 @@ def test_run_backfill_opens_one_progress_engine(monkeypatch: pytest.MonkeyPatch,
     monkeypatch.setattr("curator.thetadata.backfill.load_spxw_expirations", _expirations)
     monkeypatch.setattr("curator.thetadata.backfill.load_one", _finish)
     monkeypatch.setattr("curator.thetadata.backfill.read_storage", _storage)
+    monkeypatch.setattr(ThetaDataClient, "list_contracts", _contracts)
+    monkeypatch.setattr(ThetaDataClient, "cached_strikes", _cached)
     monkeypatch.setattr("curator.thetadata.backfill.ensure_quote_partitions", _partitions)
 
     def _writer(job: PlanJob, facts: Sequence[PendingFact]) -> int:

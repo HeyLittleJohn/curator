@@ -77,6 +77,19 @@ def _expiration_csv(days: Sequence[date]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _contracts_csv(days: Sequence[date]) -> str:
+    """Return contracts for the expirations listed on a session.
+
+    Args:
+        days: Expiration dates that exist on the requested trade date.
+
+    Returns:
+        CSV text for ``option/list/contracts/quote``.
+    """
+    lines = ["symbol,expiration,strike,right", *[f"SPXW,{day:%Y%m%d},5000,C" for day in days]]
+    return "\n".join(lines) + "\n"
+
+
 def _history_day(request: web.Request) -> str:
     """Return the session date a history request asked for.
 
@@ -238,6 +251,8 @@ def test_newest_plans_and_drains_one_session_before_the_previous(tmp_path: Path)
         """
         if request.path.endswith("/option/list/expirations"):
             return web.Response(text=_expiration_csv([EXPIRATION]), content_type="text/csv")
+        if request.path.endswith("/option/list/contracts/quote"):
+            return web.Response(text=_contracts_csv([EXPIRATION]), content_type="text/csv")
         if request.path.endswith("/option/history/eod"):
             events.append(("history", _history_day(request)))
             return web.Response(text=_eod_csv(EXPIRATION), content_type="text/csv")
@@ -292,6 +307,8 @@ def test_oldest_walks_forward(tmp_path: Path) -> None:
         """
         if request.path.endswith("/option/list/expirations"):
             return web.Response(text=_expiration_csv([EXPIRATION]), content_type="text/csv")
+        if request.path.endswith("/option/list/contracts/quote"):
+            return web.Response(text=_contracts_csv([EXPIRATION]), content_type="text/csv")
         if request.path.endswith("/option/history/eod"):
             events.append(("history", _history_day(request)))
             return web.Response(text=_eod_csv(EXPIRATION), content_type="text/csv")
@@ -339,6 +356,8 @@ def test_resume_skips_finished_sessions_and_a_rerun_makes_no_requests(tmp_path: 
         hits.append(f"{request.path}?{_history_day(request)}")
         if request.path.endswith("/option/list/expirations"):
             return web.Response(text=_expiration_csv([EXPIRATION]), content_type="text/csv")
+        if request.path.endswith("/option/list/contracts/quote"):
+            return web.Response(text=_contracts_csv([EXPIRATION]), content_type="text/csv")
         if request.path.endswith("/option/history/eod"):
             return web.Response(text=_eod_csv(EXPIRATION), content_type="text/csv")
         return web.Response(status=404, text="NO_IMPL")
@@ -401,6 +420,8 @@ def test_failed_job_stores_sanitized_error_and_a_retry_clears_it(tmp_path: Path)
         """
         if request.path.endswith("/option/list/expirations"):
             return web.Response(text=_expiration_csv([EXPIRATION]), content_type="text/csv")
+        if request.path.endswith("/option/list/contracts/quote"):
+            return web.Response(text=_contracts_csv([EXPIRATION]), content_type="text/csv")
         if request.path.endswith("/option/history/eod"):
             if state["fail"]:
                 state["fail"] = False

@@ -7,7 +7,8 @@ interest and EOD ignore the strike window and stream the full chain. An
 unlimited strike range does the same.
 
 A 472 from the terminal is an empty job, not a failure. The request meter
-counts each list or history call once. Client retries are not extra counts.
+counts each list or history call once. A cached strike list is not a call.
+Client retries are not extra counts.
 """
 
 from __future__ import annotations
@@ -88,6 +89,11 @@ async def _listed_strikes(client: ThetaDataClient, job: PlanJob, meter: RequestM
     Returns:
         Unique strikes. Empty when the terminal has no chain for that expiration.
     """
+    if job.listed_strikes is not None:
+        return [parse_strike(strike) for strike in job.listed_strikes]
+    cached = client.cached_strikes(job.symbol, job.expiration)
+    if cached is not None:
+        return [parse_strike(strike) for strike in cached]
     meter.count += 1
     found: list[Decimal] = []
     try:

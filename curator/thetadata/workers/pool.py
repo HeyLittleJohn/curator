@@ -3,8 +3,9 @@
 Each worker process runs one asyncio event loop, using the same aiomultiprocess
 pool helper as the Polygon pipeline. Child concurrency is 1. In-flight HTTP
 requests share one spawn-context semaphore of at most 4, installed in every
-worker through the pool initializer. The parent also holds a machine lock so a
-second backfill cannot start its own semaphore.
+worker through the pool initializer, along with the shared HTTP 429 cooldown.
+The parent also holds a machine lock so a second backfill cannot start its own
+semaphore.
 """
 
 from __future__ import annotations
@@ -12,6 +13,8 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from datetime import date
+from multiprocessing.sharedctypes import Synchronized
+from multiprocessing.synchronize import Semaphore as MpSemaphore
 from typing import TYPE_CHECKING, Any, Optional
 
 from aiomultiprocess import Pool
@@ -25,7 +28,9 @@ from curator.thetadata.limits import (
 )
 from curator.thetadata.limits import (
     backfill_lock,
+    install_rate_limit_cooldown,
     install_request_slots,
+    rate_limit_cooldown,
     request_slots,
 )
 from curator.utils import pool_kwarg_config
@@ -59,6 +64,17 @@ class WorkerResult:
     task_id: str
     result: Optional[BackfillResult]
     error: Optional[str]
+
+
+def install_worker_limits(slots: MpSemaphore, cooldown: Synchronized[float]) -> None:
+    """Install the parent's request semaphore and 429 cooldown in a worker.
+
+    Args:
+        slots: Semaphore created in the parent and passed through pool initargs.
+        cooldown: Shared 429 deadline created in the parent.
+    """
+    install_request_slots(slots)
+    install_rate_limit_cooldown(cooldown)
 
 
 class IdleFirst(Scheduler):
@@ -172,10 +188,11 @@ def theta_pool_kwargs(
         Keyword arguments for ``aiomultiprocess.Pool``.
     """
     slots = request_slots(concurrency)
+    cooldown = rate_limit_cooldown()
     overrides: dict[str, Any] = {
         "childconcurrency": 1,
-        "initializer": install_request_slots,
-        "initargs": (slots,),
+        "initializer": install_worker_limits,
+        "initargs": (slots, cooldown),
     }
     if worker_count is not None and worker_count > 0:
         overrides["processes"] = worker_count

@@ -145,6 +145,16 @@ class ThetaDataTerminalUnreachableError(ThetaDataClientError):
     """Theta Terminal is not running, restarting, or not accepting connections."""
 
 
+class ThetaDataCircuitOpenError(ThetaDataClientError):
+    """Repeated rate limits or an unreachable terminal stopped the run.
+
+    Unclaimed jobs stay pending so a later run can resume. The CLI uses
+    ``exit_code`` instead of the generic failure status.
+    """
+
+    exit_code: int = 2
+
+
 class ThetaDataRequestError(ThetaDataClientError):
     """The request was rejected or a response row could not be parsed."""
 

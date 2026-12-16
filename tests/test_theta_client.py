@@ -27,7 +27,7 @@ from curator.thetadata.client import (
     ThetaDataSubscriptionError,
     ThetaDataTerminalUnreachableError,
 )
-from curator.thetadata.client.retry import backoff_delay
+from curator.thetadata.client.retry import backoff_delay, equal_jitter_delay
 from curator.thetadata.client.stream import iter_csv_records, iter_ndjson_records, iter_text_lines
 from curator.thetadata.config import OPTIONS_STANDARD_CONCURRENCY, BackfillMode, Settings
 from curator.thetadata.downloaders.option import OptionGreeksDownloader, OptionTradeGreeksDownloader
@@ -86,6 +86,12 @@ def _settings(
         api_max_retries=api_max_retries,
         api_backoff_base=0.0,
         api_backoff_cap=0.0,
+        api_rate_limit_retries=api_max_retries,
+        api_rate_limit_backoff_base=0.0,
+        api_rate_limit_backoff_cap=0.0,
+        api_retry_after_cap=0.0,
+        api_timeout_retries=api_max_retries,
+        api_timeout_cooldown=0.0,
         api_timeout=api_timeout,
         api_rate_limit=api_rate_limit,
         database_url=database_url,
@@ -146,11 +152,19 @@ def test_rate_limit_cannot_exceed_account_cap() -> None:
 
 
 def test_backoff_is_bounded_exponential_with_jitter() -> None:
-    """Retry delays double until the cap, and jitter stays inside that ceiling."""
+    """Retry delays double until the cap, and jitter stays inside that ceiling.
+
+    HTTP 429 uses equal jitter, so the draw starts at half the ceiling instead
+    of zero.
+    """
     assert backoff_delay(0, base=0.5, cap=8.0, uniform=lambda _low, high: high) == 0.5
     assert backoff_delay(3, base=0.5, cap=8.0, uniform=lambda _low, high: high) == 4.0
     assert backoff_delay(10, base=0.5, cap=8.0, uniform=lambda _low, high: high) == 8.0
     assert backoff_delay(3, base=0.5, cap=8.0, uniform=lambda low, _high: low) == 0.0
+    assert equal_jitter_delay(0, base=2.0, cap=60.0, uniform=lambda _low, high: high) == 2.0
+    assert equal_jitter_delay(0, base=2.0, cap=60.0, uniform=lambda low, _high: low) == 1.0
+    assert equal_jitter_delay(2, base=2.0, cap=60.0, uniform=lambda _low, high: high) == 8.0
+    assert equal_jitter_delay(10, base=2.0, cap=60.0, uniform=lambda low, _high: low) == 30.0
 
 
 def test_downloader_defaults_are_standard_only() -> None:

@@ -42,6 +42,9 @@ ROLL_IN_EXPIRATION_DTE: int = 220
 OPTIONS_STANDARD_CONCURRENCY = 4
 # Worker processes default to that cap. A larger pool only queues behind the semaphore.
 DEFAULT_BACKFILL_WORKERS: int = OPTIONS_STANDARD_CONCURRENCY
+# Consecutive http_429 or terminal-unreachable job failures that stop a run.
+# The client has already retried each failure. Unclaimed jobs stay pending.
+CIRCUIT_FAILURE_LIMIT: int = 10
 
 # Rows copied into Postgres per insert. A one-minute quote job is hundreds of
 # thousands of rows, so 1000 rows per batch spends the run creating temp tables.
@@ -96,15 +99,55 @@ class Settings(BaseSettings):
     )
     api_max_retries: int = Field(
         default=3,
-        description="Retries after the first attempt, for transient errors only",
+        description=(
+            "Retries after the first attempt for transient HTTP statuses other than 429, "
+            "and for connect failures. Read timeouts and HTTP 429 use their own settings."
+        ),
     )
     api_backoff_base: float = Field(
         default=0.25,
-        description="Initial exponential backoff ceiling in seconds",
+        description="Initial exponential backoff ceiling in seconds for non-429 retries",
     )
     api_backoff_cap: float = Field(
         default=8.0,
-        description="Maximum exponential backoff ceiling in seconds",
+        description="Maximum exponential backoff ceiling in seconds for non-429 retries",
+    )
+    api_rate_limit_retries: int = Field(
+        default=5,
+        description=(
+            "Retries after the first HTTP 429. Env: THETADATA_API_RATE_LIMIT_RETRIES. Independent of api_max_retries."
+        ),
+    )
+    api_rate_limit_backoff_base: float = Field(
+        default=2.0,
+        description="First HTTP 429 backoff ceiling in seconds. Equal jitter draws from half of this up.",
+    )
+    api_rate_limit_backoff_cap: float = Field(
+        default=60.0,
+        description="Maximum HTTP 429 backoff ceiling in seconds",
+    )
+    api_retry_after_cap: float = Field(
+        default=120.0,
+        description=(
+            "Safety ceiling for a numeric Retry-After, in seconds. "
+            "The server value is not shortened to the short backoff cap. "
+            "Env: THETADATA_API_RETRY_AFTER_CAP."
+        ),
+    )
+    api_timeout_retries: int = Field(
+        default=1,
+        description=(
+            "Retries after a read timeout. One retry keeps a stalled chain to two read timeouts "
+            "instead of four. Connect timeouts stay on api_max_retries. "
+            "Env: THETADATA_API_TIMEOUT_RETRIES."
+        ),
+    )
+    api_timeout_cooldown: float = Field(
+        default=8.0,
+        description=(
+            "Seconds to wait after a read timeout before the retry, so Theta Terminal can drop "
+            "the timed-out query. Env: THETADATA_API_TIMEOUT_COOLDOWN."
+        ),
     )
     api_rate_limit: int = Field(
         default=OPTIONS_STANDARD_CONCURRENCY,
@@ -233,7 +276,7 @@ class Settings(BaseSettings):
             raise ValueError("batch_size must be >= 1")
         return value
 
-    @field_validator("api_max_retries")
+    @field_validator("api_max_retries", "api_rate_limit_retries", "api_timeout_retries")
     @classmethod
     def retries_are_bounded(cls, value: int) -> int:
         """Reject a negative retry count.
@@ -248,23 +291,49 @@ class Settings(BaseSettings):
             ValueError: The count is negative.
         """
         if value < 0:
-            raise ValueError("api_max_retries must be >= 0")
+            raise ValueError("retry count must be >= 0")
+        return value
+
+    @field_validator(
+        "api_backoff_base",
+        "api_backoff_cap",
+        "api_rate_limit_backoff_base",
+        "api_rate_limit_backoff_cap",
+        "api_retry_after_cap",
+        "api_timeout_cooldown",
+    )
+    @classmethod
+    def backoff_timing_is_usable(cls, value: float) -> float:
+        """Reject a backoff timing that is negative or not finite.
+
+        Args:
+            value: Delay, ceiling, or cooldown in seconds.
+
+        Returns:
+            The same value when it is finite and at least zero.
+
+        Raises:
+            ValueError: The timing is negative, infinite, or NaN. ``inf`` would
+                sleep forever.
+        """
+        if not math.isfinite(value) or value < 0:
+            raise ValueError("backoff timing must be a finite number of seconds >= 0")
         return value
 
     @model_validator(mode="after")
     def backoff_cap_covers_base(self) -> "Settings":
-        """Require the backoff ceiling to sit at or above the base delay.
+        """Require each backoff ceiling to sit at or above its base delay.
 
         Returns:
             This settings object.
 
         Raises:
-            ValueError: ``api_backoff_cap`` is below ``api_backoff_base``.
+            ValueError: A cap is below its base.
         """
-        if self.api_backoff_base < 0 or self.api_backoff_cap < 0:
-            raise ValueError("backoff timings must be >= 0")
         if self.api_backoff_cap < self.api_backoff_base:
             raise ValueError("api_backoff_cap must be >= api_backoff_base")
+        if self.api_rate_limit_backoff_cap < self.api_rate_limit_backoff_base:
+            raise ValueError("api_rate_limit_backoff_cap must be >= api_rate_limit_backoff_base")
         return self
 
     @model_validator(mode="after")

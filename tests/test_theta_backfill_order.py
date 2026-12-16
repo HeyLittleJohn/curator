@@ -10,8 +10,9 @@ from __future__ import annotations
 import asyncio
 import os
 import re
-from collections.abc import Iterator, Sequence
+from collections.abc import AsyncIterator, Iterator, Sequence
 from datetime import date, datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import cast
 
@@ -21,6 +22,7 @@ from typer.testing import CliRunner
 
 from curator.data_pipeline.main import app
 from curator.thetadata import backfill as backfill_mod
+from curator.thetadata.client.rows import ContractRow
 from curator.thetadata.jobs import PlanJob
 from curator.thetadata.limits import reset_machine_lock, reset_request_slots
 from curator.thetadata.mapping import PendingFact
@@ -171,6 +173,43 @@ class _Client:
             None.
         """
         del exc_type, exc, tb
+
+    async def list_contracts(
+        self,
+        session_date: date,
+        symbol: str | None = None,
+        *,
+        request_type: str = "quote",
+        response_format: str = "csv",
+    ) -> AsyncIterator[ContractRow]:
+        """Report the two synthetic expirations as quoted that day.
+
+        Args:
+            session_date: Session being planned. Not used.
+            symbol: Underlying filter. Not used.
+            request_type: Quote or trade. Not used.
+            response_format: Unused response format.
+
+        Yields:
+            One contract for the near expiration and one for the far expiration,
+            so the daily listing does not drop either from these order tests.
+        """
+        del session_date, symbol, request_type, response_format
+        for expiration in (NEAR, FAR):
+            yield ContractRow(symbol="SPXW", expiration=expiration, strike=Decimal("5000"), right="C")
+
+    def cached_strikes(self, symbol: str, expiration: date) -> tuple[Decimal, ...] | None:
+        """Pretend strikes were already listed so the parent does not fetch them.
+
+        Args:
+            symbol: Underlying. Not used.
+            expiration: Expiration. Not used.
+
+        Returns:
+            An empty chain. These tests replace the downloader, so the window is unused.
+        """
+        del symbol, expiration
+        return ()
 
 
 def test_claim_is_newest_first_and_oldest_reverses_it() -> None:
