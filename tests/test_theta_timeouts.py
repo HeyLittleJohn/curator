@@ -886,6 +886,53 @@ def test_circuit_stops_after_consecutive_rate_limits_and_keeps_the_rest_pending(
         )
 
 
+def test_circuit_marks_in_flight_jobs_and_leaves_the_rest_pending() -> None:
+    """Opening the circuit under continuous claiming does not take the rest of the queue.
+
+    Two jobs are in flight. The first HTTP 429 opens the circuit, so no third
+    job is claimed. The job already running is marked, and the others stay pending.
+    """
+    store = MemoryProgressStore()
+    jobs = _queued_jobs(4)
+    store.sync(jobs)
+    seen: list[PlanJob] = []
+
+    async def _process(claimed: Sequence[PlanJob]) -> list[JobOutcome]:
+        """Fail the claimed job with HTTP 429.
+
+        Args:
+            claimed: The one job just claimed.
+
+        Returns:
+            One failed outcome.
+        """
+        seen.extend(claimed)
+        return [_storm_outcome(claimed[0], "http_429")]
+
+    with pytest.raises(ThetaDataCircuitOpenError):
+        asyncio.run(
+            _claim_loop(
+                database_url=None,
+                queue=store,
+                start=date(2024, 1, 2),
+                end=date(2024, 1, 2),
+                datasets=["ohlc"],
+                limit=2,
+                process=_process,
+                order=ORDER_NEWEST,
+                circuit=FailureCircuit(1),
+            )
+        )
+    assert len(seen) == 2
+    census = store.census(start=date(2024, 1, 2), end=date(2024, 1, 2), datasets=["ohlc"])
+    assert census.failed == 2
+    assert census.pending == 2
+    assert census.running == 0
+    stored = store.failure_text(seen[0])
+    assert stored is not None
+    assert stored.startswith("http_429:")
+
+
 def test_retry_after_is_not_clamped_to_the_short_backoff_and_is_shared(monkeypatch: pytest.MonkeyPatch) -> None:
     """A Retry-After of 20 seconds is slept in full, and the next client waits too.
 
