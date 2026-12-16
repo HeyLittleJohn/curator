@@ -262,15 +262,16 @@ def plan(
     typer.echo(format_plan_counts(result), nl=False)
 
 
-def _fail(exc: Exception, *, debug: bool) -> NoReturn:
+def _fail(exc: Exception, *, debug: bool, code: int = 1) -> NoReturn:
     """Print a sanitized error, log the traceback, and exit.
 
     Args:
         exc: Failure from planning or loading.
         debug: When true, also print the sanitized traceback.
+        code: Process status. A circuit-open stop uses 2. Other failures use 1.
 
     Raises:
-        typer.Exit: Always, with status code 1.
+        typer.Exit: Always, with ``code``.
     """
     from curator.thetadata.exceptions import log_sanitized_exception, sanitize_text
 
@@ -278,7 +279,24 @@ def _fail(exc: Exception, *, debug: bool) -> NoReturn:
     typer.echo(sanitize_text(str(exc)), err=True)
     if debug:
         typer.echo(logged, err=True)
-    raise typer.Exit(code=1) from None
+    raise typer.Exit(code=code) from None
+
+
+def _exit_for(exc: Exception, *, debug: bool) -> NoReturn:
+    """Exit 2 when the circuit breaker stopped the run, otherwise 1.
+
+    Args:
+        exc: Failure from planning or loading.
+        debug: When true, also print the sanitized traceback.
+
+    Raises:
+        typer.Exit: Always.
+    """
+    from curator.thetadata.exceptions import ThetaDataCircuitOpenError
+
+    if isinstance(exc, ThetaDataCircuitOpenError):
+        _fail(exc, debug=debug, code=ThetaDataCircuitOpenError.exit_code)
+    _fail(exc, debug=debug)
 
 
 def _strike_range_option(value: str) -> int | None:
@@ -373,7 +391,7 @@ def _run_load(
             )
         )
     except Exception as exc:
-        _fail(exc, debug=debug)
+        _exit_for(exc, debug=debug)
     typer.echo(format_load_report(report), nl=False)
     if report.jobs_failed:
         raise typer.Exit(code=1)
@@ -542,7 +560,7 @@ def nightly(
             )
         )
     except Exception as exc:
-        _fail(exc, debug=debug)
+        _exit_for(exc, debug=debug)
     typer.echo(format_nightly_report(report), nl=False)
     if report.action == SKIP_EARLY:
         typer.echo(SKIP_EARLY_MESSAGE, err=True)

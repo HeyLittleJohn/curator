@@ -219,6 +219,14 @@ def _chain_handler(hits: list[str]) -> Handler:
         if path.endswith("/option/list/expirations"):
             text = f"symbol,expiration\nSPXW,{NEAR:%Y%m%d}\nSPXW,{FAR:%Y%m%d}\nSPXW,{EMPTY:%Y%m%d}\n"
             return web.Response(text=text, content_type="text/csv")
+        if path.endswith("/option/list/contracts/quote"):
+            text = (
+                "symbol,expiration,strike,right\n"
+                f"SPXW,{NEAR:%Y%m%d},5000,C\n"
+                f"SPXW,{FAR:%Y%m%d},5000,C\n"
+                f"SPXW,{EMPTY:%Y%m%d},5000,C\n"
+            )
+            return web.Response(text=text, content_type="text/csv")
         if path.endswith("/option/list/strikes"):
             return web.Response(text=_strikes_csv(), content_type="text/csv")
         expiration = request.query.get("expiration", "")
@@ -688,6 +696,97 @@ def test_full_chain_and_max_dte(tmp_path: Path) -> None:
     asyncio.run(_run())
     assert _strikes_for(captured, DATASET_QUOTES, NEAR) == frozenset(STRIKES)
     assert Decimal("4700") in _strikes_for(captured, DATASET_QUOTES, FAR)
+
+
+def test_strikes_are_listed_once_and_unlisted_expirations_are_not_planned(tmp_path: Path) -> None:
+    """Two sessions and three intraday datasets share one strike list per expiration.
+
+    An expiration on the all-time list that ``option/list/contracts`` does not
+    return for the trade date is not planned and is not requested.
+    """
+    hits: list[str] = []
+    later = date(2024, 1, 3)
+
+    async def handler(request: web.Request) -> web.Response:
+        """Serve two active expirations and withhold the unlisted one.
+
+        Args:
+            request: Terminal request.
+
+        Returns:
+            CSV, or 472 for an expiration that should not have been planned.
+        """
+        hits.append(f"{request.path}?{request.query_string}")
+        path = request.path
+        if path.endswith("/option/list/expirations"):
+            text = f"symbol,expiration\nSPXW,{NEAR:%Y%m%d}\nSPXW,{FAR:%Y%m%d}\nSPXW,{EMPTY:%Y%m%d}\n"
+            return web.Response(text=text, content_type="text/csv")
+        if path.endswith("/option/list/contracts/quote"):
+            text = f"symbol,expiration,strike,right\nSPXW,{NEAR:%Y%m%d},5000,C\nSPXW,{FAR:%Y%m%d},5000,C\n"
+            return web.Response(text=text, content_type="text/csv")
+        if path.endswith("/option/list/strikes"):
+            return web.Response(text=_strikes_csv(), content_type="text/csv")
+        expiration = request.query.get("expiration", "")
+        if expiration == f"{EMPTY:%Y%m%d}":
+            return web.Response(status=500, text="unlisted expiration was requested")
+        bodies = {
+            "/option/history/quote": _quote_csv,
+            "/option/history/ohlc": _ohlc_csv,
+            "/option/history/greeks/first_order": _greeks_csv,
+        }
+        for suffix, builder in bodies.items():
+            if path.endswith(suffix):
+                exp = date(int(expiration[0:4]), int(expiration[4:6]), int(expiration[6:8]))
+                return web.Response(text=builder(exp), content_type="text/csv")
+        return web.Response(status=404, text="NO_IMPL")
+
+    async def _run() -> None:
+        """Load two sessions of the three intraday datasets.
+
+        Returns:
+            None.
+        """
+        runner, base_url = await _serve(handler)
+        try:
+
+            def writer(job: PlanJob, facts: Sequence[PendingFact]) -> int:
+                """Count a batch without storing it.
+
+                Args:
+                    job: Job the batch belongs to.
+                    facts: Rows that would be stored.
+
+                Returns:
+                    How many rows the batch held.
+                """
+                del job
+                return len(facts)
+
+            report = await run_backfill(
+                start=SESSION,
+                end=later,
+                api_base_url=base_url,
+                database_url=None,
+                datasets=["quotes", "ohlc", "greeks_first_order"],
+                strike_range=1,
+                lock_path=tmp_path / "strikes.lock",
+                queue=MemoryProgressStore(),
+                use_pool=False,
+                writer=writer,
+            )
+        finally:
+            await runner.cleanup()
+        assert report.jobs_failed == 0, report.errors
+        assert report.jobs_done == 12
+        assert report.jobs_empty == 0
+        assert report.requests == len(hits)
+
+    asyncio.run(_run())
+    strike_hits = [hit for hit in hits if "/option/list/strikes" in hit]
+    assert len(strike_hits) == 2
+    assert {hit.split("expiration=", 1)[1][:8] for hit in strike_hits} == {f"{NEAR:%Y%m%d}", f"{FAR:%Y%m%d}"}
+    assert not any(f"{EMPTY:%Y%m%d}" in hit for hit in hits)
+    assert sum("/option/list/contracts/quote" in hit for hit in hits) == 2
 
 
 def test_cli_lists_load_commands_and_requires_a_database(tmp_path: Path) -> None:

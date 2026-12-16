@@ -1,9 +1,12 @@
 """Async ThetaData v3 client for the Options Standard plan.
 
 History and list calls stream CSV or NDJSON. One spawn-context semaphore,
-shared with every aiomultiprocess worker, caps in-flight requests. The client
-retries rate limits, disconnects, and server errors with bounded jittered
-backoff, and it releases the slot while it waits.
+shared with every aiomultiprocess worker, caps in-flight requests. HTTP 429
+and read timeouts use their own retry schedules. Other transient errors keep
+the short full-jitter backoff. The client releases the slot while it waits,
+and a 429 pushes a shared cooldown so other workers do not start a new
+request during that wait. ``option/list/strikes`` is cached on the client for
+``(symbol, expiration)``, including an empty chain.
 """
 
 from __future__ import annotations
@@ -31,7 +34,7 @@ from curator.thetadata.client.errors import (
     sanitize_text,
 )
 from curator.thetadata.client.failure import tag_failure
-from curator.thetadata.client.retry import backoff_delay
+from curator.thetadata.client.retry import backoff_delay, equal_jitter_delay
 from curator.thetadata.client.rows import (
     ContractRow,
     EodRow,
@@ -44,7 +47,12 @@ from curator.thetadata.client.rows import (
 )
 from curator.thetadata.client.stream import iter_response_records, iter_text_lines
 from curator.thetadata.config import Settings
-from curator.thetadata.limits import account_request_slot
+from curator.thetadata.limits import (
+    account_request_slot,
+    note_rate_limit,
+    rate_limit_deadline,
+    rate_limit_wait,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -100,6 +108,8 @@ class ThetaDataClient:
         self._session: aiohttp.ClientSession | None = None
         self._sleep = sleep or asyncio.sleep
         self._uniform = uniform
+        self._strikes: dict[tuple[str, date], tuple[Decimal, ...]] = {}
+        self._rate_limit_ready_at = 0.0
 
     async def __aenter__(self) -> ThetaDataClient:
         """Open the HTTP session.
@@ -226,15 +236,51 @@ class ThetaDataClient:
             response_format: ``csv`` or ``ndjson``.
 
         Yields:
-            One strike row.
+            One strike row. A later call for the same symbol and expiration
+            yields the cached strikes and does not open a request. An empty
+            chain is cached too.
+
+        Raises:
+            ThetaDataNoDataError: The first call for this expiration got 472.
+                The empty result is cached, so the next call yields nothing.
         """
-        async for row in self._iter_models(
-            "option/list/strikes",
-            {"symbol": symbol, "expiration": _format_expiration(expiration)},
-            StrikeRow,
-            response_format,
-        ):
-            yield row
+        key = _strike_cache_key(symbol, expiration)
+        if key is not None and key in self._strikes:
+            for strike in self._strikes[key]:
+                yield StrikeRow(symbol=key[0], strike=strike)
+            return
+        found: list[Decimal] = []
+        try:
+            async for row in self._iter_models(
+                "option/list/strikes",
+                {"symbol": symbol, "expiration": _format_expiration(expiration)},
+                StrikeRow,
+                response_format,
+            ):
+                found.append(row.strike)
+                yield row
+        except ThetaDataNoDataError:
+            if key is not None:
+                self._strikes[key] = ()
+            raise
+        if key is not None:
+            self._strikes[key] = tuple(found)
+
+    def cached_strikes(self, symbol: str, expiration: date) -> tuple[Decimal, ...] | None:
+        """Return strikes already listed for one expiration.
+
+        Args:
+            symbol: Underlying symbol.
+            expiration: Expiration date.
+
+        Returns:
+            The cached strikes, or ``None`` when this client has not listed
+            that expiration. An empty tuple means the terminal reported no strikes.
+        """
+        key = _strike_cache_key(symbol, expiration)
+        if key is None or key not in self._strikes:
+            return None
+        return self._strikes[key]
 
     async def list_contracts(
         self,
@@ -528,16 +574,17 @@ class ThetaDataClient:
         query = _query(params, response_format)
         validate_chain_request(path, query)
         yielded = False
-        attempts = self.settings.api_max_retries + 1
-        for attempt in range(attempts):
+        for attempt in range(_attempt_budget(self.settings)):
             retry_after: float | None = None
+            kind: str | None = None
             try:
+                await self._await_rate_limit()
                 async with account_request_slot(self.settings.api_rate_limit):
                     async with self.session.get(self._url(path), params=query) as response:
                         if response.status != 200:
                             error = await _error_from_response(response, query, path)
-                            give_up = yielded or not _is_transient(response.status) or attempt == attempts - 1
-                            if give_up:
+                            kind = _status_retry(response.status, attempt, self.settings, yielded=yielded)
+                            if kind is None:
                                 raise error
                             retry_after = _retry_after(response)
                             logger.warning("ThetaData %s returned HTTP %s; retrying", path, response.status)
@@ -549,10 +596,11 @@ class ThetaDataClient:
             except ThetaDataClientError:
                 raise
             except (TimeoutError, aiohttp.ClientError) as exc:
-                if yielded or attempt == attempts - 1:
+                kind = _transport_retry(exc, attempt, self.settings, yielded=yielded)
+                if kind is None:
                     raise _transport_failure(path, exc) from None
                 _warn_retry(path, exc)
-            await self._pause(attempt, retry_after)
+            await self._pause(attempt, retry_after, kind or "transient")
         raise ThetaDataTerminalUnreachableError(_terminal_message(path))
 
     async def _iter_models(
@@ -595,15 +643,17 @@ class ThetaDataClient:
         Raises:
             ThetaDataClientError: The terminal returned a terminal error, or retries ran out.
         """
-        attempts = self.settings.api_max_retries + 1
-        for attempt in range(attempts):
+        for attempt in range(_attempt_budget(self.settings)):
             retry_after: float | None = None
+            kind: str | None = None
             try:
+                await self._await_rate_limit()
                 async with account_request_slot(self.settings.api_rate_limit):
                     async with self.session.get(self._url(endpoint), params=params) as response:
                         if response.status != 200:
                             error = await _error_from_response(response, params, endpoint)
-                            if not _is_transient(response.status) or attempt == attempts - 1:
+                            kind = _status_retry(response.status, attempt, self.settings, yielded=False)
+                            if kind is None:
                                 raise error
                             retry_after = _retry_after(response)
                             logger.warning("ThetaData %s returned HTTP %s; retrying", endpoint, response.status)
@@ -613,31 +663,81 @@ class ThetaDataClient:
             except ThetaDataClientError:
                 raise
             except (TimeoutError, aiohttp.ClientError) as exc:
-                if attempt == attempts - 1:
+                kind = _transport_retry(exc, attempt, self.settings, yielded=False)
+                if kind is None:
                     raise _transport_failure(endpoint, exc) from None
                 _warn_retry(endpoint, exc)
-            await self._pause(attempt, retry_after)
+            await self._pause(attempt, retry_after, kind or "transient")
         raise ThetaDataTerminalUnreachableError(_terminal_message(endpoint))
 
-    async def _pause(self, attempt: int, retry_after: float | None) -> None:
+    async def _await_rate_limit(self) -> None:
+        """Wait out a shared 429 cooldown before taking a request slot.
+
+        The client that recorded the cooldown already slept in ``_pause``.
+        Other clients in this process, and workers that share the deadline,
+        sleep here so they do not open a new request during that window.
+
+        Returns:
+            None.
+        """
+        deadline = rate_limit_deadline()
+        if deadline <= self._rate_limit_ready_at:
+            return
+        remaining = rate_limit_wait()
+        if remaining <= 0:
+            self._rate_limit_ready_at = deadline
+            return
+        await self._sleep(remaining)
+        self._rate_limit_ready_at = rate_limit_deadline()
+
+    async def _pause(self, attempt: int, retry_after: float | None, kind: str) -> None:
         """Sleep outside the request slot.
 
         Args:
             attempt: Zero-based retry index.
             retry_after: Terminal ``Retry-After`` seconds, when the header is numeric.
+            kind: ``rate_limit``, ``read_timeout``, or ``transient``.
         """
-        if self._uniform is None:
-            delay = backoff_delay(attempt, self.settings.api_backoff_base, self.settings.api_backoff_cap)
+        delay = self._retry_delay(attempt, retry_after, kind)
+        if kind == "rate_limit" and delay > 0:
+            self._rate_limit_ready_at = note_rate_limit(delay)
+        await self._sleep(delay)
+
+    def _retry_delay(self, attempt: int, retry_after: float | None, kind: str) -> float:
+        """Choose the sleep for one retry.
+
+        Args:
+            attempt: Zero-based retry index.
+            retry_after: Terminal ``Retry-After`` seconds, when the header is numeric.
+            kind: ``rate_limit``, ``read_timeout``, or ``transient``.
+
+        Returns:
+            Seconds to sleep. A numeric ``Retry-After`` is honored up to
+            ``api_retry_after_cap`` and is not shortened to the short backoff cap.
+            Read timeouts wait ``api_timeout_cooldown`` instead.
+        """
+        if kind == "read_timeout":
+            return self.settings.api_timeout_cooldown
+        if kind == "rate_limit":
+            delay = _jittered(
+                equal_jitter_delay,
+                attempt,
+                self.settings.api_rate_limit_backoff_base,
+                self.settings.api_rate_limit_backoff_cap,
+                self._uniform,
+            )
         else:
-            delay = backoff_delay(
+            delay = _jittered(
+                backoff_delay,
                 attempt,
                 self.settings.api_backoff_base,
                 self.settings.api_backoff_cap,
-                uniform=self._uniform,
+                self._uniform,
             )
-        if retry_after is not None:
-            delay = min(self.settings.api_backoff_cap, max(delay, retry_after))
-        await self._sleep(delay)
+        honored = _honored_retry_after(retry_after, self.settings.api_retry_after_cap)
+        if honored is not None:
+            return max(delay, honored)
+        return delay
 
     def _url(self, endpoint: str) -> str:
         """Join the base URL and a normalized path.
@@ -833,16 +933,124 @@ def _history_params(
     return params
 
 
-def _is_transient(status: int) -> bool:
-    """Return whether an HTTP status is worth a bounded retry.
+def _strike_cache_key(symbol: str, expiration: date | str) -> tuple[str, date] | None:
+    """Return the strike-cache identity, or ``None`` when it cannot be cached.
+
+    Args:
+        symbol: Underlying symbol.
+        expiration: Expiration date, or ``*``.
+
+    Returns:
+        ``(SYMBOL, expiration)`` for a dated expiration. ``None`` for ``*``
+        or a blank symbol, which are not cached.
+    """
+    if not isinstance(expiration, date):
+        return None
+    cleaned = symbol.strip().upper()
+    if not cleaned:
+        return None
+    return (cleaned, expiration)
+
+
+def _attempt_budget(settings: Settings) -> int:
+    """Return how many attempts cover every retry schedule.
+
+    Args:
+        settings: Client settings. Each schedule is retries after the first try.
+
+    Returns:
+        One plus the largest retry count. The per-failure check still stops
+        a schedule that is shorter than this budget.
+    """
+    return 1 + max(settings.api_max_retries, settings.api_rate_limit_retries, settings.api_timeout_retries)
+
+
+def _status_retry(status: int, attempt: int, settings: Settings, *, yielded: bool) -> str | None:
+    """Return the retry kind for an HTTP status, or ``None`` to raise.
 
     Args:
         status: HTTP status code.
+        attempt: Zero-based attempt index.
+        settings: Retry schedules.
+        yielded: True when a row was already delivered. A partial body is not retried.
 
     Returns:
-        True for rate limits, disconnects, and temporary server failures.
+        ``rate_limit`` for HTTP 429, ``transient`` for other retryable statuses,
+        or ``None`` when the caller should raise.
     """
-    return status in _TRANSIENT_STATUSES
+    if yielded:
+        return None
+    if status == 429:
+        if attempt >= settings.api_rate_limit_retries:
+            return None
+        return "rate_limit"
+    if status in _TRANSIENT_STATUSES and attempt < settings.api_max_retries:
+        return "transient"
+    return None
+
+
+def _transport_retry(exc: BaseException, attempt: int, settings: Settings, *, yielded: bool) -> str | None:
+    """Return the retry kind for a transport error, or ``None`` to raise.
+
+    Args:
+        exc: Timeout or aiohttp client error.
+        attempt: Zero-based attempt index.
+        settings: Retry schedules.
+        yielded: True when a row was already delivered.
+
+    Returns:
+        ``read_timeout`` for a socket read timeout, ``transient`` for a connect
+        timeout or other client error, or ``None`` when the caller should raise.
+    """
+    if yielded:
+        return None
+    if isinstance(exc, TimeoutError) and not isinstance(exc, aiohttp.ConnectionTimeoutError):
+        if attempt >= settings.api_timeout_retries:
+            return None
+        return "read_timeout"
+    if attempt >= settings.api_max_retries:
+        return None
+    return "transient"
+
+
+def _jittered(
+    schedule: Callable[..., float],
+    attempt: int,
+    base: float,
+    cap: float,
+    uniform: Callable[[float, float], float] | None,
+) -> float:
+    """Draw one backoff delay.
+
+    Args:
+        schedule: ``backoff_delay`` or ``equal_jitter_delay``.
+        attempt: Zero-based retry index.
+        base: First-retry ceiling in seconds.
+        cap: Maximum ceiling in seconds.
+        uniform: Test stub, or ``None`` for ``random.uniform``.
+
+    Returns:
+        The delay in seconds.
+    """
+    if uniform is None:
+        return schedule(attempt, base, cap)
+    return schedule(attempt, base, cap, uniform=uniform)
+
+
+def _honored_retry_after(retry_after: float | None, cap: float) -> float | None:
+    """Return a Retry-After wait that is not shortened to the short backoff cap.
+
+    Args:
+        retry_after: Parsed header, or ``None`` when it was missing or not numeric.
+        cap: Safety ceiling in seconds. Zero disables the header.
+
+    Returns:
+        Seconds to wait for the header, capped at ``cap``. ``None`` when the
+        header is missing, not positive, or the safety cap is zero.
+    """
+    if retry_after is None or retry_after <= 0 or cap <= 0:
+        return None
+    return min(retry_after, cap)
 
 
 def _retry_after(response: aiohttp.ClientResponse) -> float | None:

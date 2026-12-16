@@ -1,6 +1,7 @@
 """Re-export ThetaData errors from the cycle-free exceptions module."""
 
 from curator.thetadata.exceptions import (
+    ThetaDataCircuitOpenError,
     ThetaDataClientError,
     ThetaDataMachineLockError,
     ThetaDataNoDataError,
@@ -12,6 +13,7 @@ from curator.thetadata.exceptions import (
 )
 
 __all__ = [
+    "ThetaDataCircuitOpenError",
     "ThetaDataClientError",
     "ThetaDataMachineLockError",
     "ThetaDataNoDataError",

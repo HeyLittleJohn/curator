@@ -2,6 +2,7 @@
 
 from curator.thetadata.client.endpoints import STANDARD_ENDPOINTS
 from curator.thetadata.client.errors import (
+    ThetaDataCircuitOpenError,
     ThetaDataClientError,
     ThetaDataMachineLockError,
     ThetaDataNoDataError,
@@ -32,6 +33,7 @@ __all__ = [
     "OpenInterestRow",
     "QuoteRow",
     "StrikeRow",
+    "ThetaDataCircuitOpenError",
     "ThetaDataClient",
     "ThetaDataClientError",
     "ThetaDataMachineLockError",

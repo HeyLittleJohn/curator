@@ -136,6 +136,11 @@ def _chain(hits: list[str], *, fail: bool) -> Handler:
         path = request.path
         if path.endswith("/option/list/expirations"):
             return web.Response(text=f"symbol,expiration\nSPXW,{EXP:%Y%m%d}\n", content_type="text/csv")
+        if path.endswith("/option/list/contracts/quote"):
+            return web.Response(
+                text=f"symbol,expiration,strike,right\nSPXW,{EXP:%Y%m%d},5000,C\n",
+                content_type="text/csv",
+            )
         if path.endswith("/option/list/strikes"):
             return web.Response(text="symbol,strike\nSPXW,5000\n", content_type="text/csv")
         if path.endswith("/option/history/quote"):

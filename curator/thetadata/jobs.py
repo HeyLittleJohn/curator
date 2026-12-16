@@ -10,8 +10,9 @@ top-level type so ``aiomultiprocess`` can pickle it into a worker process.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
+from decimal import Decimal
 
 SYMBOL_SPXW = "SPXW"
 
@@ -45,6 +46,10 @@ class PlanJob:
         interval_s: Bar length in seconds, or ``None`` for a daily dataset.
         symbol: Underlying. This planner builds ``SPXW`` jobs.
         calendar_dte: Calendar days from ``trade_date`` to ``expiration``.
+        listed_strikes: Strikes from ``option/list/strikes`` for this expiration,
+            when the parent already fetched them. ``None`` means the worker
+            should list them. An empty tuple means the terminal had no strikes.
+            Not part of the progress identity.
     """
 
     dataset: str
@@ -53,6 +58,7 @@ class PlanJob:
     interval_s: int | None
     symbol: str = SYMBOL_SPXW
     calendar_dte: int = 0
+    listed_strikes: tuple[Decimal, ...] | None = field(default=None, compare=False, hash=False)
 
     def key(self) -> tuple[str, date, date]:
         """Return the progress-table identity.
