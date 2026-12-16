@@ -29,6 +29,7 @@ from curator.thetadata.backfill import run_backfill
 from curator.thetadata.calendar import trading_sessions
 from curator.thetadata.config import (
     BACKFILL_START,
+    DEFAULT_BATCH_SIZE,
     NEAR_EXPIRATION_DTE,
     ROLL_IN_EXPIRATION_DTE,
     STANDARD_EXPIRATION_DTE,
@@ -376,7 +377,7 @@ async def run_nightly(
     strike_range: int | None = DEFAULT_STRIKE_RANGE,
     worker_count: int | None = None,
     lock_path: Path | None = None,
-    batch_size: int = 1000,
+    batch_size: int = DEFAULT_BATCH_SIZE,
     queue: ProgressQueue | None = None,
     use_pool: bool = True,
     writer: Callable[[PlanJob, Sequence[PendingFact]], int] | None = None,

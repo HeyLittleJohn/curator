@@ -12,7 +12,7 @@ from typing import Annotated, NoReturn, Optional
 
 import typer
 
-from curator.thetadata.config import BackfillMode
+from curator.thetadata.config import DEFAULT_BATCH_SIZE, BackfillMode
 
 theta_app = typer.Typer(help="ThetaData historical backfill commands")
 
@@ -71,6 +71,24 @@ RollInDteOption = Annotated[
     typer.Option(
         "--roll-in-dte",
         help="Also keep the next monthly, quarterly, or end-of-month expiration through this DTE. Default 220.",
+    ),
+]
+BatchSizeOption = Annotated[
+    int,
+    typer.Option(
+        "--batch-size",
+        envvar="THETADATA_BATCH_SIZE",
+        help=f"Fact rows copied into Postgres per insert. Default {DEFAULT_BATCH_SIZE}.",
+    ),
+]
+ExactCountsOption = Annotated[
+    bool,
+    typer.Option(
+        "--exact-counts",
+        help=(
+            "Count fact-table rows for the end-of-run report. "
+            "The default sums theta.progress and does not scan quotes, ohlc, or greeks."
+        ),
     ),
 ]
 ModeOption = Annotated[
@@ -335,6 +353,8 @@ def _run_load(
     weekly_dte: int,
     standard_dte: int,
     roll_in_dte: int,
+    batch_size: int,
+    exact_counts: bool,
     debug: bool,
 ) -> None:
     """Run a backfill or a single day and print counts.
@@ -353,6 +373,8 @@ def _run_load(
         weekly_dte: Inclusive DTE for non-third-Friday weeklies.
         standard_dte: Inclusive DTE for monthlies, quarterlies, and end-of-month.
         roll_in_dte: Inclusive DTE for the next standard expiration.
+        batch_size: Fact rows copied per insert.
+        exact_counts: When true, count fact-table rows. The default sums progress.
         debug: Print the sanitized traceback when the load fails.
 
     Returns:
@@ -388,6 +410,8 @@ def _run_load(
                 weekly_dte=weekly_dte,
                 standard_dte=standard_dte,
                 roll_in_dte=roll_in_dte,
+                batch_size=batch_size,
+                exact_counts=exact_counts,
             )
         )
     except Exception as exc:
@@ -435,6 +459,8 @@ def backfill(
     weekly_dte: WeeklyDteOption = 50,
     standard_dte: StandardDteOption = 183,
     roll_in_dte: RollInDteOption = 220,
+    batch_size: BatchSizeOption = DEFAULT_BATCH_SIZE,
+    exact_counts: ExactCountsOption = False,
     debug: DebugOption = False,
 ) -> None:
     """Download SPXW jobs for a date range and print counts only.
@@ -456,6 +482,8 @@ def backfill(
         weekly_dte=weekly_dte,
         standard_dte=standard_dte,
         roll_in_dte=roll_in_dte,
+        batch_size=batch_size,
+        exact_counts=exact_counts,
         debug=debug,
     )
 
@@ -473,6 +501,8 @@ def load_day(
     weekly_dte: WeeklyDteOption = 50,
     standard_dte: StandardDteOption = 183,
     roll_in_dte: RollInDteOption = 220,
+    batch_size: BatchSizeOption = DEFAULT_BATCH_SIZE,
+    exact_counts: ExactCountsOption = False,
     debug: DebugOption = False,
 ) -> None:
     """Download one SPXW session and print row counts, bytes, and the projected backfill."""
@@ -490,6 +520,8 @@ def load_day(
         weekly_dte=weekly_dte,
         standard_dte=standard_dte,
         roll_in_dte=roll_in_dte,
+        batch_size=batch_size,
+        exact_counts=exact_counts,
         debug=debug,
     )
 
@@ -521,6 +553,7 @@ def nightly(
     weekly_dte: WeeklyDteOption = 50,
     standard_dte: StandardDteOption = 183,
     roll_in_dte: RollInDteOption = 220,
+    batch_size: BatchSizeOption = DEFAULT_BATCH_SIZE,
     debug: DebugOption = False,
 ) -> None:
     """Plan and load today plus unfinished sessions in the lookback.
@@ -557,6 +590,7 @@ def nightly(
                 weekly_dte=weekly_dte,
                 standard_dte=standard_dte,
                 roll_in_dte=roll_in_dte,
+                batch_size=batch_size,
             )
         )
     except Exception as exc:

@@ -21,6 +21,7 @@ from curator.thetadata.identity import normalize_symbol, parse_right, parse_stri
 from curator.thetadata.jobs import (
     DATASET_EOD,
     DATASET_GREEKS_FIRST_ORDER,
+    DATASET_NAMES,
     DATASET_OHLC,
     DATASET_OPEN_INTEREST,
     DATASET_QUOTES,
@@ -323,20 +324,59 @@ def collapse_records(records: list[dict[str, Cell]], conflict: tuple[str, ...]) 
 
 
 def contract_insert_sql() -> str:
-    """Return the contract upsert statement.
+    """Return the contract insert statement.
+
+    Existing contracts are left unchanged. ``DO UPDATE`` would lock every
+    matched row and write a new tuple even when the natural key is already
+    stored. The ids come from ``contract_lookup_sql``.
 
     Returns:
-        ``INSERT ... ON CONFLICT`` SQL that reads ``tmp_theta_contracts`` and
-        returns the surrogate id. The conflict key is the contracts unique key.
+        ``INSERT ... ON CONFLICT DO NOTHING`` SQL that reads
+        ``tmp_theta_contracts``. The conflict key is the contracts unique key.
     """
     return """
 INSERT INTO theta.contracts (symbol, expiration, strike, "right")
 SELECT DISTINCT symbol, expiration, strike, "right"
 FROM tmp_theta_contracts
 ON CONFLICT (symbol, expiration, strike, "right")
-DO UPDATE SET symbol = EXCLUDED.symbol
-RETURNING id, symbol, expiration, strike, "right"
+DO NOTHING
 """
+
+
+def contract_lookup_sql() -> str:
+    """Return the id lookup for contracts just copied into the temp table.
+
+    Returns:
+        SQL that joins ``theta.contracts`` to ``tmp_theta_contracts`` and
+        returns the surrogate id with the natural key. New and existing rows
+        are both returned.
+    """
+    return """
+SELECT c.id, c.symbol, c.expiration, c.strike, c."right"
+FROM theta.contracts AS c
+JOIN tmp_theta_contracts AS t
+  ON c.symbol = t.symbol
+ AND c.expiration = t.expiration
+ AND c.strike = t.strike
+ AND c."right" = t."right"
+"""
+
+
+def fact_temp_name(table: str) -> str:
+    """Return the reused temp table name for one fact dataset.
+
+    Args:
+        table: Fact table name. One of the SPXW datasets.
+
+    Returns:
+        A lowercase identifier such as ``tmp_theta_facts_quotes``.
+
+    Raises:
+        LoadError: ``table`` is not a known dataset.
+    """
+    if table not in DATASET_NAMES:
+        raise LoadError("unsafe fact table")
+    return f"tmp_theta_facts_{table}"
 
 
 def fact_insert_sql(spec: FactSpec) -> str:
@@ -351,10 +391,11 @@ def fact_insert_sql(spec: FactSpec) -> str:
     columns = ", ".join(sql_ident(name) for name in spec.column_names)
     conflict = ", ".join(sql_ident(name) for name in spec.conflict)
     assignments = ", ".join(f"{sql_ident(name)} = EXCLUDED.{sql_ident(name)}" for name in spec.update_names)
+    temp = fact_temp_name(spec.table)
     return f"""
 INSERT INTO theta.{spec.table} ({columns})
 SELECT {columns}
-FROM tmp_theta_facts
+FROM {temp}
 ON CONFLICT ({conflict})
 DO UPDATE SET {assignments}
 """

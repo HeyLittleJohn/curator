@@ -461,8 +461,14 @@ def test_upsert_sql_uses_the_schema_conflict_keys() -> None:
     quote_sql = " ".join(fact_insert_sql(SPECS[DATASET_QUOTES]).split())
     eod_sql = " ".join(fact_insert_sql(SPECS[DATASET_EOD]).split())
     assert "ON CONFLICT (contract_id, ts)" in quote_sql
+    assert "DO UPDATE SET" in quote_sql
+    assert "FROM tmp_theta_facts_quotes" in quote_sql
     assert 'ON CONFLICT (contract_id, "date")' in eod_sql
-    assert 'ON CONFLICT (symbol, expiration, strike, "right")' in " ".join(contract_insert_sql().split())
+    contract_sql = " ".join(contract_insert_sql().split())
+    assert 'ON CONFLICT (symbol, expiration, strike, "right")' in contract_sql
+    assert "DO NOTHING" in contract_sql
+    assert "DO UPDATE" not in contract_sql
+    assert "RETURNING" not in contract_sql
     key = map_fact(
         _job(DATASET_QUOTES, NEAR, 60),
         QuoteRow(

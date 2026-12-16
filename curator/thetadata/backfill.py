@@ -15,9 +15,11 @@ keeps one job in flight per worker and claims the next as soon as a worker
 finishes, instead of waiting for every job in a claimed batch. Workers
 stream and upsert. The parent holds the machine lock for the whole run so a
 second backfill cannot open its own request semaphore. The default pool is 4
-processes, the same cap as the account-wide HTTP semaphore. A streak of HTTP
-429 or terminal-unreachable failures stops the run. Jobs already in flight
-are marked, and unclaimed jobs stay pending.
+processes, the same cap as the account-wide HTTP semaphore. End-of-run row
+counts come from ``theta.progress`` unless exact counts are requested. Quote
+partitions are created once before workers start. A streak of HTTP 429 or
+terminal-unreachable failures stops the run. Jobs already in flight are
+marked, and unclaimed jobs stay pending.
 """
 
 from __future__ import annotations
@@ -39,6 +41,7 @@ from curator.thetadata.client.http import ThetaDataClient
 from curator.thetadata.config import (
     CIRCUIT_FAILURE_LIMIT,
     DEFAULT_BACKFILL_WORKERS,
+    DEFAULT_BATCH_SIZE,
     NEAR_EXPIRATION_DTE,
     ROLL_IN_EXPIRATION_DTE,
     STANDARD_EXPIRATION_DTE,
@@ -52,7 +55,7 @@ from curator.thetadata.exceptions import (
     ThetaDataTerminalUnreachableError,
 )
 from curator.thetadata.identity import calendar_dte, normalize_symbol
-from curator.thetadata.jobs import DATASETS_INTRADAY, SYMBOL_SPXW, PlanJob
+from curator.thetadata.jobs import DATASET_QUOTES, DATASETS_INTRADAY, SYMBOL_SPXW, PlanJob
 from curator.thetadata.limits import backfill_lock
 from curator.thetadata.mapping import LoadError, PendingFact
 from curator.thetadata.planner import (
@@ -82,7 +85,7 @@ from curator.thetadata.report import (
     read_storage,
     session_span,
 )
-from curator.thetadata.upsert import open_engine, write_batch
+from curator.thetadata.upsert import ensure_quote_partitions, open_engine, write_batch
 from curator.thetadata.window import DEFAULT_STRIKE_RANGE
 from curator.thetadata.workers.load import JobOutcome, load_one, load_plan_job, safe_error
 from curator.thetadata.workers.pool import IdleFirst, theta_pool_kwargs
@@ -1097,7 +1100,7 @@ async def run_backfill(
     strike_range: int | None = DEFAULT_STRIKE_RANGE,
     worker_count: int | None = None,
     lock_path: Path | None = None,
-    batch_size: int = 1000,
+    batch_size: int = DEFAULT_BATCH_SIZE,
     queue: ProgressQueue | None = None,
     use_pool: bool = True,
     writer: Callable[[PlanJob, Sequence[PendingFact]], int] | None = None,
@@ -1107,6 +1110,7 @@ async def run_backfill(
     standard_dte: int = STANDARD_EXPIRATION_DTE,
     roll_in_dte: int = ROLL_IN_EXPIRATION_DTE,
     failure_limit: int = CIRCUIT_FAILURE_LIMIT,
+    exact_counts: bool = False,
 ) -> LoadReport:
     """Plan a range and load the jobs that are not already finished.
 
@@ -1143,6 +1147,8 @@ async def run_backfill(
             ``standard_dte``.
         failure_limit: Consecutive HTTP 429 or terminal-unreachable failures
             that stop the run. The default is 10.
+        exact_counts: When true, the report counts fact-table rows. The default
+            sums ``theta.progress`` and does not scan those tables.
 
     Returns:
         Counts and byte sizes. A second call after every session in the range
@@ -1193,7 +1199,12 @@ async def run_backfill(
         stored_rows: dict[tuple[str, str], int] = {}
         stored_bytes = empty_bytes()
     else:
-        stored_rows, stored_bytes = read_storage(database_url, effective_start, effective_end)
+        stored_rows, stored_bytes = read_storage(
+            database_url,
+            effective_start,
+            effective_end,
+            exact=exact_counts,
+        )
     new_rows, done, empty, failed = _counts(outcomes)
     requests = list_requests + sum(outcome.requests for outcome in outcomes)
     errors = tuple(outcome.error for outcome in outcomes if outcome.error)
@@ -1275,6 +1286,8 @@ async def _load(
             return [], 0
         tally = _ParentRequests()
         circuit = FailureCircuit(failure_limit)
+        if database_url is not None and DATASET_QUOTES in datasets:
+            ensure_quote_partitions(database_url, effective_start, effective_end)
         async with ThetaDataClient(_client_settings(api_base_url)) as client:
             try:
                 expirations = await load_spxw_expirations(client)

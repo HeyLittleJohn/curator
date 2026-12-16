@@ -46,6 +46,10 @@ DEFAULT_BACKFILL_WORKERS: int = OPTIONS_STANDARD_CONCURRENCY
 # The client has already retried each failure. Unclaimed jobs stay pending.
 CIRCUIT_FAILURE_LIMIT: int = 10
 
+# Rows copied into Postgres per insert. A one-minute quote job is hundreds of
+# thousands of rows, so 1000 rows per batch spends the run creating temp tables.
+DEFAULT_BATCH_SIZE: int = 10_000
+
 
 class BackfillMode(str, Enum):
     """Backfill mode selection."""
@@ -174,8 +178,8 @@ class Settings(BaseSettings):
         description="Number of worker processes (defaults to 4, the Options Standard concurrency cap)",
     )
     batch_size: int = Field(
-        default=1000,
-        description="Number of records to insert per batch",
+        default=DEFAULT_BATCH_SIZE,
+        description="Fact rows copied into Postgres per insert. Env: THETADATA_BATCH_SIZE.",
     )
 
     # Backfill settings
@@ -252,6 +256,24 @@ class Settings(BaseSettings):
         """
         if value is not None and (not math.isfinite(value) or value <= 0):
             raise ValueError("api_timeout must be a finite number of seconds greater than 0")
+        return value
+
+    @field_validator("batch_size")
+    @classmethod
+    def batch_size_is_positive(cls, value: int) -> int:
+        """Reject an insert batch that cannot hold a row.
+
+        Args:
+            value: Configured batch size.
+
+        Returns:
+            The same value when it is at least 1.
+
+        Raises:
+            ValueError: The batch size is below 1.
+        """
+        if value < 1:
+            raise ValueError("batch_size must be >= 1")
         return value
 
     @field_validator("api_max_retries", "api_rate_limit_retries", "api_timeout_retries")
