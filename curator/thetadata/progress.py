@@ -15,7 +15,9 @@ later expiration first and then the dataset name descending (``quotes``,
 not keep that ``ORDER BY`` in ``RETURNING``, so the store sorts the claimed
 jobs by ``(trade_date, expiration, dataset)`` after the statement.
 ``unfinished_dates`` is one ``SELECT DISTINCT`` of sessions that still have a
-pending, running, or failed row. A failed row stores sanitized failure text
+pending, running, or failed row. Requeue and touch each run as one
+``UPDATE ... FROM (VALUES ...)`` per chunk of 1000 jobs, still guarded by the
+row's current status. A failed row stores sanitized failure text
 in ``error`` and clears it when the job is requeued or finished. The
 in-memory store uses one lock around the same transitions for tests and for
 a plan that has no database URL. CI does not open Postgres.
@@ -1486,22 +1488,7 @@ class PostgresProgressStore:
         Returns:
             Rows updated. A row that is no longer failed is left alone.
         """
-        return self._update_jobs(
-            jobs,
-            f"""
-            UPDATE {_SCHEMA}.progress
-            SET status = '{PENDING}',
-                interval_s = :interval_s,
-                row_count = 0,
-                error = NULL,
-                updated_at = clock_timestamp()
-            WHERE dataset = :dataset
-              AND "date" = :trade_date
-              AND expiration = :expiration
-              AND status = '{FAILED}'
-            RETURNING dataset
-            """,
-        )
+        return self._update_jobs(jobs, "requeue")
 
     def _touch(self, jobs: Sequence[PlanJob]) -> int:
         """Update the interval on a still-pending row.
@@ -1510,48 +1497,101 @@ class PostgresProgressStore:
             jobs: Keys classified as ``touch``.
 
         Returns:
-            Rows updated.
+            Rows updated. A row that is no longer pending is left alone.
         """
-        return self._update_jobs(
-            jobs,
-            f"""
-            UPDATE {_SCHEMA}.progress
-            SET interval_s = :interval_s,
-                updated_at = clock_timestamp()
-            WHERE dataset = :dataset
-              AND "date" = :trade_date
-              AND expiration = :expiration
-              AND status = '{PENDING}'
-            RETURNING dataset
-            """,
-        )
+        return self._update_jobs(jobs, "touch")
 
-    def _update_jobs(self, jobs: Sequence[PlanJob], statement_sql: str) -> int:
-        """Run one parameterized update for each job.
+    def _update_jobs(self, jobs: Sequence[PlanJob], kind: str) -> int:
+        """Update a set of progress rows in chunks of ``_INSERT_BATCH``.
 
         Args:
-            jobs: Jobs to update.
-            statement_sql: SQL with dataset, date, expiration, and interval binds.
+            jobs: Jobs to update. Duplicate keys keep the last interval.
+            kind: ``requeue`` or ``touch``.
 
         Returns:
             Rows updated.
+
+        Raises:
+            ProgressError: ``kind`` is not ``requeue`` or ``touch``.
         """
         if not jobs:
             return 0
-        statement = text(statement_sql)
         updated = 0
-        for job in jobs:
-            rows = self._connection.execute(
-                statement,
-                {
-                    "dataset": job.dataset,
-                    "trade_date": job.trade_date,
-                    "expiration": job.expiration,
-                    "interval_s": job.interval_s,
-                },
-            ).fetchall()
-            updated += len(rows)
+        for batch in _batches(_coalesce_jobs(jobs)):
+            statement, params = _progress_update_statement(kind, batch)
+            updated += len(self._connection.execute(text(statement), params).fetchall())
         return updated
+
+
+def _coalesce_jobs(jobs: Sequence[PlanJob]) -> list[PlanJob]:
+    """Keep the last job for each progress key, in primary-key order.
+
+    Args:
+        jobs: Jobs to update. A repeated key keeps the later interval.
+
+    Returns:
+        One job per ``(dataset, trade_date, expiration)``, sorted by that key
+        so concurrent updates lock index leaves in the same order.
+    """
+    chosen: dict[tuple[str, date, date], PlanJob] = {}
+    for job in jobs:
+        chosen[job.key()] = job
+    return sorted(chosen.values(), key=lambda job: job.key())
+
+
+def _progress_update_statement(kind: str, jobs: Sequence[PlanJob]) -> tuple[str, dict[str, object]]:
+    """Build one bulk progress update.
+
+    Args:
+        kind: ``requeue`` returns failed rows to pending and clears the error.
+            ``touch`` changes ``interval_s`` on rows that are still pending.
+        jobs: Jobs in this chunk. Must be non-empty.
+
+    Returns:
+        SQL and bind parameters. One statement updates every job in ``jobs``.
+
+    Raises:
+        ProgressError: ``kind`` is not ``requeue`` or ``touch``.
+    """
+    if kind == "requeue":
+        assignment = f"""
+            status = '{PENDING}',
+            interval_s = batch.interval_s,
+            row_count = 0,
+            error = NULL,
+            updated_at = clock_timestamp()
+        """
+        required = FAILED
+    elif kind == "touch":
+        assignment = """
+            interval_s = batch.interval_s,
+            updated_at = clock_timestamp()
+        """
+        required = PENDING
+    else:
+        raise ProgressError("unknown progress update")
+    values: list[str] = []
+    params: dict[str, object] = {}
+    for index, job in enumerate(jobs):
+        values.append(
+            f"(CAST(:dataset_{index} AS text), CAST(:trade_date_{index} AS date), "
+            f"CAST(:expiration_{index} AS date), CAST(:interval_s_{index} AS smallint))"
+        )
+        params[f"dataset_{index}"] = job.dataset
+        params[f"trade_date_{index}"] = job.trade_date
+        params[f"expiration_{index}"] = job.expiration
+        params[f"interval_s_{index}"] = job.interval_s
+    statement = f"""
+        UPDATE {_SCHEMA}.progress AS progress
+        SET {assignment}
+        FROM (VALUES {", ".join(values)}) AS batch(dataset, trade_date, expiration, interval_s)
+        WHERE progress.dataset = batch.dataset
+          AND progress."date" = batch.trade_date
+          AND progress.expiration = batch.expiration
+          AND progress.status = '{required}'
+        RETURNING progress.dataset
+    """
+    return statement, params
 
 
 def pending_insert_statement() -> Insert:

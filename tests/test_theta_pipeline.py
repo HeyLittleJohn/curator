@@ -21,13 +21,14 @@ from sqlalchemy.engine import Engine
 
 from curator.thetadata.backfill import _claim_loop, run_backfill
 from curator.thetadata.client.http import ThetaDataClient
-from curator.thetadata.config import Settings
+from curator.thetadata.config import DEFAULT_BATCH_SIZE, Settings
 from curator.thetadata.jobs import PlanJob
 from curator.thetadata.limits import ACCOUNT_CONCURRENCY, account_request_slot, request_slots, reset_request_slots
 from curator.thetadata.mapping import ContractKey, PendingFact
 from curator.thetadata.progress import DONE, FAILED, ORDER_NEWEST, MemoryProgressStore
 from curator.thetadata.report import empty_bytes as report_empty_bytes
 from curator.thetadata.stream_job import RequestMeter
+from curator.thetadata.upsert import contract_cache_for
 from curator.thetadata.workers.load import (
     JobOutcome,
     close_worker_client,
@@ -589,6 +590,151 @@ def test_worker_reuses_engine_and_client(monkeypatch: pytest.MonkeyPatch) -> Non
     assert starts == [1]
 
 
+def test_reused_worker_engine_keeps_the_contract_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Later jobs write through the same engine, so the contract cache survives.
+
+    ``load_one`` still hands each batch to ``persist`` on a worker thread. That
+    function is the worker's ``write_batch`` closure, and the batch size from
+    the parent is the one the stream sees.
+    """
+    engines: list[Engine] = []
+    seen_batches: list[int] = []
+    key = _fact().contract
+
+    class _Engine:
+        """Stand-in engine. The contract cache is keyed by this object."""
+
+        def dispose(self) -> None:
+            """Drop the fake engine.
+
+            Returns:
+                None.
+            """
+            return None
+
+    def _open(url: str, *, pool_size: int | None = None, max_overflow: int | None = None) -> Engine:
+        """Open one engine for the whole worker.
+
+        Args:
+            url: Ignored database URL.
+            pool_size: Pool size the worker requested.
+            max_overflow: Overflow the worker requested.
+
+        Returns:
+            The fake engine.
+        """
+        del url
+        assert (pool_size, max_overflow) == (1, 1)
+        engine = cast(Engine, _Engine())
+        engines.append(engine)
+        return engine
+
+    class _Client:
+        """Stand-in client. No socket is opened."""
+
+        def __init__(self, settings: Settings, **kwargs: object) -> None:
+            """Store settings.
+
+            Args:
+                settings: Client settings.
+                kwargs: Ignored test doubles.
+            """
+            del kwargs
+            self.settings = settings
+
+        async def start(self) -> None:
+            """Start the fake client.
+
+            Returns:
+                None.
+            """
+            return None
+
+        async def close(self) -> None:
+            """Close the fake client.
+
+            Returns:
+                None.
+            """
+            return None
+
+    def _write(engine: Engine, job: PlanJob, facts: Sequence[PendingFact]) -> int:
+        """Record the engine and remember one contract id on its cache.
+
+        Args:
+            engine: Engine ``persist`` received.
+            job: Unused job.
+            facts: Batch the writer thread passed in.
+
+        Returns:
+            The number of facts.
+        """
+        del job
+        cache = contract_cache_for(engine)
+        if cache.get(key) is None:
+            cache.store({key: 7})
+        else:
+            assert cache.get(key) == 7
+        seen_batches.append(len(facts))
+        return len(facts)
+
+    async def _stream(
+        client: ThetaDataClient,
+        job: PlanJob,
+        strike_range: int | None,
+        batch_size: int,
+        meter: RequestMeter,
+    ) -> AsyncIterator[list[PendingFact]]:
+        """Yield two batches at the caller's batch size.
+
+        Args:
+            client: Unused.
+            job: Unused.
+            strike_range: Unused.
+            batch_size: Size forwarded from ``load_plan_job``.
+            meter: Counted so the outcome reports one request.
+
+        Yields:
+            One fact, twice.
+        """
+        del client, job, strike_range
+        assert batch_size == DEFAULT_BATCH_SIZE
+        meter.count += 1
+        yield [_fact()]
+        yield [_fact()]
+
+    monkeypatch.setattr("curator.thetadata.workers.load.open_engine", _open)
+    monkeypatch.setattr("curator.thetadata.workers.load.ThetaDataClient", _Client)
+    monkeypatch.setattr("curator.thetadata.workers.load.write_batch", _write)
+    monkeypatch.setattr("curator.thetadata.workers.load.stream_fact_batches", _stream)
+
+    async def _run() -> None:
+        """Load two jobs on one loop.
+
+        Returns:
+            None.
+        """
+        for index in range(2):
+            outcome = await load_plan_job(
+                _plan(date(2024, 3, index + 1)),
+                "http://127.0.0.1:9/v3",
+                "postgresql://unused",
+                None,
+                DEFAULT_BATCH_SIZE,
+            )
+            assert outcome.status == DONE
+            assert outcome.row_count == 2
+        await close_worker_client()
+
+    try:
+        asyncio.run(_run())
+    finally:
+        reset_worker_cache()
+    assert len(engines) == 1
+    assert seen_batches == [1, 1, 1, 1]
+    assert contract_cache_for(engines[0]).get(key) == 7
+
+
 def test_run_backfill_opens_one_progress_engine(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Claim and mark reuse one progress engine for the run."""
     created = {"n": 0}
@@ -710,9 +856,27 @@ def test_run_backfill_opens_one_progress_engine(monkeypatch: pytest.MonkeyPatch,
 
     monkeypatch.setattr("curator.thetadata.progress._create_engine", _create)
     monkeypatch.setattr("curator.thetadata.progress.PostgresProgressStore", _store)
+    partitions: list[tuple[date, date]] = []
+
+    def _partitions(database_url: str, start: date, end: date) -> list[str]:
+        """Record the one partition pass and do not open a database.
+
+        Args:
+            database_url: Unused URL. Not opened.
+            start: First session date.
+            end: Last session date.
+
+        Returns:
+            No partition names. The fake engine is not a database.
+        """
+        del database_url
+        partitions.append((start, end))
+        return []
+
     monkeypatch.setattr("curator.thetadata.backfill.load_spxw_expirations", _expirations)
     monkeypatch.setattr("curator.thetadata.backfill.load_one", _finish)
     monkeypatch.setattr("curator.thetadata.backfill.read_storage", _storage)
+    monkeypatch.setattr("curator.thetadata.backfill.ensure_quote_partitions", _partitions)
 
     def _writer(job: PlanJob, facts: Sequence[PendingFact]) -> int:
         """Ignore rows. The patched loader does not call this.
@@ -745,6 +909,7 @@ def test_run_backfill_opens_one_progress_engine(monkeypatch: pytest.MonkeyPatch,
     assert created["n"] == 1
     assert disposed["n"] == 1
     assert begins["n"] >= 2
+    assert partitions == [(_DAY, _DAY)]
 
 
 async def _sleep_job(delay: float) -> float:
