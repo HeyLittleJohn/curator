@@ -14,8 +14,9 @@ from pathlib import Path
 from typing import cast
 
 import pytest
+import typer
 from sqlalchemy.engine import Connection, Engine
-from typer.testing import CliRunner
+from typer.core import TyperCommand, TyperGroup, TyperOption
 
 from curator.data_pipeline.main import app
 from curator.thetadata.backfill import run_backfill
@@ -443,6 +444,54 @@ def test_requeue_and_touch_update_one_chunk_at_a_time() -> None:
         duplicate_store._update_jobs([same], "rewrite")
 
 
+def _theta_command(name: str) -> TyperCommand:
+    """Return one registered theta subcommand.
+
+    Args:
+        name: Command name, such as ``backfill``.
+
+    Returns:
+        The command Typer registers under ``curator theta``. Options are read
+        from this object. Rendered help is not used, because Rich inserts ANSI
+        resets at hyphens when color is on, so ``--exact-counts`` is not one
+        contiguous string in a styled 80-column help panel.
+
+    Raises:
+        AssertionError: ``theta`` or ``name`` is not registered.
+    """
+    click_app = typer.main.get_command(app)
+    if not isinstance(click_app, TyperGroup):
+        raise AssertionError("curator CLI is not a command group")
+    root = click_app.make_context("curator", [])
+    theta = click_app.get_command(root, "theta")
+    if not isinstance(theta, TyperGroup):
+        raise AssertionError("theta command is not registered")
+    theta_ctx = theta.make_context("theta", [], parent=root)
+    command = theta.get_command(theta_ctx, name)
+    if not isinstance(command, TyperCommand):
+        raise AssertionError(f"{name} is not a theta command")
+    return command
+
+
+def _option(command: TyperCommand, flag: str) -> TyperOption:
+    """Return one long option from a theta command.
+
+    Args:
+        command: Registered theta subcommand.
+        flag: Long option name, including the leading dashes.
+
+    Returns:
+        The Click option registered under ``flag``.
+
+    Raises:
+        AssertionError: ``flag`` is not an option on ``command``.
+    """
+    for param in command.params:
+        if flag in param.opts and isinstance(param, TyperOption):
+            return param
+    raise AssertionError(f"{flag} is not registered")
+
+
 def test_batch_size_defaults_to_ten_thousand() -> None:
     """Load commands use the larger batch and can still request exact counts."""
     assert DEFAULT_BATCH_SIZE == 10_000
@@ -451,14 +500,26 @@ def test_batch_size_defaults_to_ten_thousand() -> None:
     assert inspect.signature(run_backfill).parameters["exact_counts"].default is False
     with pytest.raises(Exception, match="batch_size must be >= 1"):
         Settings(_env_file=None, batch_size=0, database_url=None)
-    runner = CliRunner()
-    for command in ("backfill", "load-day"):
-        result = runner.invoke(app, ["theta", command, "--help"])
-        assert result.exit_code == 0
-        assert "--exact-counts" in result.stdout
-        assert "--batch-size" in result.stdout
-        assert "10000" in result.stdout
-    nightly = runner.invoke(app, ["theta", "nightly", "--help"])
-    assert nightly.exit_code == 0
-    assert "--batch-size" in nightly.stdout
-    assert "--exact-counts" not in nightly.stdout
+    for name, required in (
+        ("backfill", ["--start", "2024-01-02", "--end", "2024-01-02"]),
+        ("load-day", ["--date", "2024-01-02"]),
+    ):
+        command = _theta_command(name)
+        batch = _option(command, "--batch-size")
+        exact = _option(command, "--exact-counts")
+        assert batch.default == DEFAULT_BATCH_SIZE
+        assert batch.envvar == "THETADATA_BATCH_SIZE"
+        assert exact.is_flag is True
+        assert exact.default is False
+        parsed = command.make_context(name, [*required, "--batch-size", "2500", "--exact-counts"])
+        assert parsed.params["batch_size"] == 2500
+        assert parsed.params["exact_counts"] is True
+        defaults = command.make_context(name, required)
+        assert defaults.params["batch_size"] == DEFAULT_BATCH_SIZE
+        assert defaults.params["exact_counts"] is False
+    nightly = _theta_command("nightly")
+    assert _option(nightly, "--batch-size").default == DEFAULT_BATCH_SIZE
+    assert _option(nightly, "--batch-size").envvar == "THETADATA_BATCH_SIZE"
+    assert all("--exact-counts" not in param.opts for param in nightly.params)
+    with pytest.raises(Exception, match="No such option: --exact-counts"):
+        nightly.make_context("nightly", ["--exact-counts"])
