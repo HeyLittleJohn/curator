@@ -192,11 +192,20 @@ def temp_prepare_sql(table: str, columns: Sequence[tuple[str, str]]) -> tuple[st
     return create, f"TRUNCATE {table}"
 
 
-def open_engine(database_url: str) -> Engine:
+def open_engine(
+    database_url: str,
+    *,
+    pool_size: int | None = None,
+    max_overflow: int | None = None,
+) -> Engine:
     """Open a sync engine for one worker.
 
     Args:
         database_url: Postgres URL. Not logged.
+        pool_size: Connection pool size. ``None`` keeps SQLAlchemy's default.
+            A worker that reuses the engine passes 1.
+        max_overflow: Extra connections above ``pool_size``. ``None`` keeps
+            SQLAlchemy's default. A reused worker engine passes 1.
 
     Returns:
         An engine with echo and parameter logging off.
@@ -209,7 +218,16 @@ def open_engine(database_url: str) -> Engine:
         url = to_sync_database_url(database_url)
     except MigrationError as exc:
         raise LoadError(str(exc)) from None
-    return create_engine(url, echo=False, hide_parameters=True, pool_pre_ping=True)
+    if pool_size is None and max_overflow is None:
+        return create_engine(url, echo=False, hide_parameters=True, pool_pre_ping=True)
+    return create_engine(
+        url,
+        echo=False,
+        hide_parameters=True,
+        pool_pre_ping=True,
+        pool_size=5 if pool_size is None else pool_size,
+        max_overflow=10 if max_overflow is None else max_overflow,
+    )
 
 
 def ensure_quote_partitions(database_url: str, start: date, end: date) -> list[str]:

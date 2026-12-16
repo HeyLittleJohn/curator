@@ -1621,9 +1621,82 @@ def _batches(jobs: Sequence[PlanJob]) -> Iterator[Sequence[PlanJob]]:
         yield jobs[offset : offset + _INSERT_BATCH]
 
 
+def _progress_engine_url(database_url: str | None) -> str | None:
+    """Return a sync URL, or ``None`` when the caller has no database.
+
+    Args:
+        database_url: Postgres URL, or ``None`` for the in-memory queue.
+            Not logged.
+
+    Returns:
+        A ``postgresql+psycopg`` URL, or ``None`` when ``database_url`` is empty.
+
+    Raises:
+        ProgressError: The URL is not a postgresql URL. The message has no URL.
+    """
+    if database_url is None or not database_url.strip():
+        return None
+    from curator.thetadata.migrate import MigrationError, to_sync_database_url
+
+    try:
+        return to_sync_database_url(database_url.strip())
+    except MigrationError as exc:
+        raise ProgressError(str(exc)) from None
+
+
+@contextmanager
+def open_progress_engine(database_url: str | None) -> Generator[Engine | None, None, None]:
+    """Open one progress engine and dispose it when the run ends.
+
+    A backfill used to call ``open_progress_store`` on every claim and every
+    mark, which connected, authenticated, and disconnected each time. Callers
+    that pass the yielded engine into ``progress_transaction`` reuse the pool
+    for the whole run.
+
+    Args:
+        database_url: Postgres URL, or ``None`` when the queue is in memory.
+            Not logged.
+
+    Yields:
+        An engine, or ``None`` when there is no URL. The engine is disposed
+        when the block exits.
+
+    Raises:
+        ProgressError: The URL is not a postgresql URL. The message has no URL.
+    """
+    url = _progress_engine_url(database_url)
+    if url is None:
+        yield None
+        return
+    engine = _create_engine(url)
+    try:
+        yield engine
+    finally:
+        engine.dispose()
+
+
+@contextmanager
+def progress_transaction(engine: Engine) -> Generator[PostgresProgressStore, None, None]:
+    """Open one short transaction on a run-scoped progress engine.
+
+    Args:
+        engine: Engine owned by ``open_progress_engine``. Not logged.
+
+    Yields:
+        A store bound to that transaction. It commits when the block exits.
+    """
+    with engine.begin() as connection:
+        yield PostgresProgressStore(connection)
+
+
 @contextmanager
 def open_progress_store(database_url: str | None) -> Generator[ProgressQueue, None, None]:
     """Open a progress queue and commit it on success.
+
+    One-shot callers (plan, nightly orphan reset) still get a fresh engine
+    that is disposed when the block exits. A backfill that claims in a loop
+    should use ``open_progress_engine`` once and ``progress_transaction`` per
+    claim or mark.
 
     Args:
         database_url: Postgres URL, or ``None`` for the in-memory queue.
@@ -1638,18 +1711,12 @@ def open_progress_store(database_url: str | None) -> Generator[ProgressQueue, No
     if database_url is None or not database_url.strip():
         yield MemoryProgressStore()
         return
-    from curator.thetadata.migrate import MigrationError, to_sync_database_url
-
-    try:
-        url = to_sync_database_url(database_url.strip())
-    except MigrationError as exc:
-        raise ProgressError(str(exc)) from None
-    engine = _create_engine(url)
-    try:
-        with engine.begin() as connection:
-            yield PostgresProgressStore(connection)
-    finally:
-        engine.dispose()
+    with open_progress_engine(database_url) as engine:
+        if engine is None:
+            yield MemoryProgressStore()
+            return
+        with progress_transaction(engine) as store:
+            yield store
 
 
 def _create_engine(url: str) -> Engine:
