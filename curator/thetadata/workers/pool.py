@@ -15,6 +15,8 @@ from datetime import date
 from typing import TYPE_CHECKING, Any, Optional
 
 from aiomultiprocess import Pool
+from aiomultiprocess.scheduler import Scheduler
+from aiomultiprocess.types import Queue, QueueID, TaskID
 
 from curator.thetadata.client.errors import sanitize_text
 from curator.thetadata.config import BackfillMode, Settings
@@ -59,7 +61,99 @@ class WorkerResult:
     error: Optional[str]
 
 
-def theta_pool_kwargs(worker_count: int | None = None, *, concurrency: int | None = None) -> dict[str, Any]:
+class IdleFirst(Scheduler):
+    """Send the next task to the worker queue with the fewest tasks in flight.
+
+    Round-robin keeps handing work to queues in order. After a fast job
+    finishes, the next submission can land on a worker that is still busy
+    while the worker that just finished sits idle. This scheduler remembers
+    which queue accepted each task and prefers a queue whose count has
+    returned to zero.
+    """
+
+    def __init__(self) -> None:
+        """Start with no queues."""
+        super().__init__()
+        self._inflight: dict[QueueID, int] = {}
+        self._task_queue: dict[TaskID, QueueID] = {}
+
+    def register_queue(self, tx: Queue) -> QueueID:
+        """Record one transmit queue.
+
+        Args:
+            tx: Queue the pool will send tasks on. The scheduler does not write it.
+
+        Returns:
+            The new queue id.
+        """
+        del tx
+        qid = QueueID(len(self._inflight))
+        self._inflight[qid] = 0
+        return qid
+
+    def register_process(self, qid: QueueID) -> None:
+        """Ignore a process registration.
+
+        Args:
+            qid: Queue the process reads. Counts live on the queue, so a
+                second process on the same queue does not reset them.
+
+        Returns:
+            None.
+        """
+        del qid
+
+    def schedule_task(
+        self,
+        task_id: TaskID,
+        func: object,
+        args: object,
+        kwargs: object,
+    ) -> QueueID:
+        """Assign ``task_id`` to the least-loaded queue.
+
+        Args:
+            task_id: Pool task id. Stored so completion frees the same queue.
+            func: Coroutine the pool will run. Unused.
+            args: Positional arguments. Unused.
+            kwargs: Keyword arguments. Unused.
+
+        Returns:
+            The queue that should receive the task.
+
+        Raises:
+            RuntimeError: No queue has been registered.
+        """
+        del func, args, kwargs
+        if not self._inflight:
+            raise RuntimeError("ThetaData pool scheduler has no worker queues")
+        qid = min(self._inflight, key=self._inflight.__getitem__)
+        self._inflight[qid] += 1
+        self._task_queue[task_id] = qid
+        return qid
+
+    def complete_task(self, task_id: TaskID) -> None:
+        """Mark one task finished so its queue can take another.
+
+        Args:
+            task_id: Task the pool has collected a result for.
+
+        Returns:
+            None. An unknown id is ignored so a recycled worker cannot
+            drive a queue count negative.
+        """
+        qid = self._task_queue.pop(task_id, None)
+        if qid is None:
+            return
+        self._inflight[qid] = max(0, self._inflight.get(qid, 0) - 1)
+
+
+def theta_pool_kwargs(
+    worker_count: int | None = None,
+    *,
+    concurrency: int | None = None,
+    scheduler: Scheduler | None = None,
+) -> dict[str, Any]:
     """Build ``aiomultiprocess.Pool`` kwargs for ThetaData workers.
 
     Reuses curator's pool defaults, including one uvloop event loop per
@@ -71,6 +165,8 @@ def theta_pool_kwargs(worker_count: int | None = None, *, concurrency: int | Non
     Args:
         worker_count: Worker processes. ``None`` keeps curator's default.
         concurrency: Account-wide cap. ``None`` uses 4. Values above 4 raise.
+        scheduler: Task scheduler. ``None`` keeps round-robin. The backfill
+            pool passes ``IdleFirst`` so a finished worker receives the next job.
 
     Returns:
         Keyword arguments for ``aiomultiprocess.Pool``.
@@ -84,6 +180,8 @@ def theta_pool_kwargs(worker_count: int | None = None, *, concurrency: int | Non
     if worker_count is not None and worker_count > 0:
         overrides["processes"] = worker_count
         overrides["queuecount"] = worker_count
+    if scheduler is not None:
+        overrides["scheduler"] = scheduler
     return pool_kwarg_config(overrides)
 
 
