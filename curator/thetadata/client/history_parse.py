@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 
 from curator.thetadata.client.rows import (
     EodRow,
@@ -134,10 +134,16 @@ EOD_TYPES: tuple[type, ...] = (EodRow, ParsedEod)
 PRICED_TYPES: tuple[type, ...] = QUOTE_TYPES + OHLC_TYPES + GREEKS_TYPES
 
 _Builder = Callable[[Sequence[str], Mapping[str, int], "_ParseCache"], ParsedHistory]
+_CACHE_LIMIT = 4096
 
 
 class _ParseCache:
-    """Reuse repeated cell values inside one response body."""
+    """Reuse repeated cell values inside one response body.
+
+    Decimals and integers are capped. A chain's prices are nearly unique, so
+    an uncapped map would retain every cell for the whole body. Dates and
+    timestamps repeat across the chain and stay small.
+    """
 
     def __init__(self) -> None:
         """Start empty maps for this body only."""
@@ -158,8 +164,12 @@ class _ParseCache:
         found = self.decimals.get(text)
         if found is not None:
             return found
-        parsed = Decimal(text)
-        self.decimals[text] = parsed
+        try:
+            parsed = Decimal(text)
+        except InvalidOperation as exc:
+            raise ValueError("history number is not a decimal") from exc
+        if len(self.decimals) < _CACHE_LIMIT:
+            self.decimals[text] = parsed
         return parsed
 
     def day(self, text: str) -> date:
@@ -216,7 +226,8 @@ class _ParseCache:
             return found
         token = text[:-2] if text.endswith(".0") else text
         parsed = int(token)
-        self.ints[text] = parsed
+        if len(self.ints) < _CACHE_LIMIT:
+            self.ints[text] = parsed
         return parsed
 
 

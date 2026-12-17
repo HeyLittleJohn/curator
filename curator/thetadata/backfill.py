@@ -29,6 +29,7 @@ from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 
 from aiomultiprocess import Pool
@@ -405,15 +406,23 @@ def _with_strikes(job: PlanJob, client: ThetaDataClient, strike_range: int | Non
         strike_range: Window width. ``None`` leaves the job unchanged.
 
     Returns:
-        The same job, or a copy carrying ``listed_strikes``. Daily jobs and
-        an unlimited strike range are unchanged.
+        The same job, or a copy carrying ``listed_strikes`` and, for a bulk
+        job, ``listed_chains`` for every covered expiration already cached.
+        Daily jobs and an unlimited strike range are unchanged.
     """
     if strike_range is None or job.dataset not in DATASETS_INTRADAY or job.listed_strikes is not None:
         return job
-    cached = client.cached_strikes(job.symbol, job.expiration)
-    if cached is None:
+    expirations = job.covered if job.covered else (job.expiration,)
+    chains: list[tuple[date, tuple[Decimal, ...]]] = []
+    for expiration in expirations:
+        cached = client.cached_strikes(job.symbol, expiration)
+        if cached is None:
+            continue
+        chains.append((expiration, cached))
+    if not chains:
         return job
-    return replace(job, listed_strikes=cached)
+    lead = next((strikes for expiration, strikes in chains if expiration == job.expiration), None)
+    return replace(job, listed_strikes=lead, listed_chains=tuple(chains))
 
 
 async def _prepare_session(

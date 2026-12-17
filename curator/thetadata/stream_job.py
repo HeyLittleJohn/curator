@@ -136,8 +136,9 @@ async def _strikes_for(
     Returns:
         Unique strikes. Empty when the terminal has no chain.
     """
-    if job.listed_strikes is not None and expiration == job.expiration:
-        return [parse_strike(strike) for strike in job.listed_strikes]
+    attached = _attached_strikes(job, expiration)
+    if attached is not None:
+        return [parse_strike(strike) for strike in attached]
     cached = client.cached_strikes(job.symbol, expiration)
     if cached is not None:
         return [parse_strike(strike) for strike in cached]
@@ -149,6 +150,26 @@ async def _strikes_for(
     except ThetaDataNoDataError:
         return []
     return found
+
+
+def _attached_strikes(job: PlanJob, expiration: date) -> tuple[Decimal, ...] | None:
+    """Return a strike list the parent already fetched.
+
+    Args:
+        job: Job that may carry ``listed_chains`` or the lead's ``listed_strikes``.
+        expiration: Expiration to look up.
+
+    Returns:
+        The attached strikes, including an empty tuple when the terminal had
+        no chain. ``None`` when this expiration was not attached.
+    """
+    if job.listed_chains is not None:
+        for listed, strikes in job.listed_chains:
+            if listed == expiration:
+                return strikes
+    if job.listed_strikes is not None and expiration == job.expiration:
+        return job.listed_strikes
+    return None
 
 
 def _request_expiration(job: PlanJob) -> date | str:

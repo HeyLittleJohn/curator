@@ -8,9 +8,17 @@ from collections.abc import Callable
 from datetime import date
 from decimal import Decimal
 
+import pytest
 from pydantic import BaseModel
 
-from curator.thetadata.client.history_parse import ParsedEod, ParsedGreeks, ParsedQuote, parse_history_lines
+from curator.thetadata.client.history_parse import (
+    _CACHE_LIMIT,
+    ParsedEod,
+    ParsedGreeks,
+    ParsedQuote,
+    _ParseCache,
+    parse_history_lines,
+)
 from curator.thetadata.client.rows import EodRow, GreeksRow, QuoteRow
 from curator.thetadata.client.stream import split_csv_cells
 
@@ -149,6 +157,21 @@ def test_history_csv_matches_the_validated_models() -> None:
     assert eod[0].created is None
     assert eod[0].bid is None
     assert split_csv_cells('SPXW,"5,000",CALL') == ["SPXW", "5,000", "CALL"]
+
+
+def test_bad_decimal_raises_value_error_and_the_cache_is_bounded() -> None:
+    """A non-numeric cell fails the parse, and unique decimals do not grow without limit."""
+    text = "symbol,expiration,strike,right,timestamp,bid,ask\nSPXW,20240119,5000,CALL,2024-01-19T09:30:00,nope,1\n"
+    with pytest.raises(ValueError, match="decimal"):
+        parse_history_lines(iter(text.splitlines()), QuoteRow)
+    cache = _ParseCache()
+    for index in range(_CACHE_LIMIT + 25):
+        cache.decimal(str(index))
+        cache.integer(str(index))
+    assert len(cache.decimals) == _CACHE_LIMIT
+    assert len(cache.ints) == _CACHE_LIMIT
+    assert cache.decimal("0") == Decimal("0")
+    assert cache.decimal(str(_CACHE_LIMIT + 10)) == Decimal(_CACHE_LIMIT + 10)
 
 
 def test_slot_parser_is_faster_than_the_line_slice_and_model_path() -> None:

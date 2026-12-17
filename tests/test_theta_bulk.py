@@ -6,11 +6,12 @@ Nothing here opens Postgres, VS3D, or Theta Terminal.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from datetime import date, datetime
 from decimal import Decimal
 from typing import cast
 
+from curator.thetadata.backfill import _with_strikes
 from curator.thetadata.client.history_parse import ParsedEod, ParsedQuote
 from curator.thetadata.client.http import ThetaDataClient
 from curator.thetadata.client.rows import OptionRight
@@ -18,7 +19,7 @@ from curator.thetadata.config import Settings
 from curator.thetadata.jobs import DATASET_EOD, DATASET_QUOTES, PlanJob
 from curator.thetadata.mapping import PendingFact
 from curator.thetadata.planner import run_plan
-from curator.thetadata.progress import FAILED, MemoryProgressStore
+from curator.thetadata.progress import FAILED, MemoryProgressStore, StoredJob
 from curator.thetadata.stream_job import RequestMeter, stream_fact_batches
 
 DAY = date(2022, 5, 16)
@@ -184,6 +185,188 @@ def test_claim_order_stays_newest_first() -> None:
     eod = [job for job in claimed if job.dataset == "eod"]
     assert {job.expiration for job in eod} == {FAR}
     assert all(job.covered == (NEAR, FAR) for job in eod)
+
+
+def _stored(store: MemoryProgressStore, dataset: str) -> list[StoredJob]:
+    """Return stored rows for one dataset on the shared session.
+
+    Args:
+        store: Progress queue.
+        dataset: Dataset name.
+
+    Returns:
+        The stored rows.
+    """
+    return store.stored_jobs(start=DAY, end=DAY, datasets=[dataset])
+
+
+def _no_overlap(rows: Sequence[StoredJob]) -> None:
+    """Assert no expiration is claimed by two progress rows.
+
+    Args:
+        rows: Stored rows for one dataset and session.
+
+    Returns:
+        None.
+    """
+    seen: list[date] = []
+    for row in rows:
+        seen.extend(row.covered or (row.expiration,))
+    assert len(seen) == len(set(seen))
+
+
+def test_turning_bulk_off_expands_an_open_bulk_row() -> None:
+    """An open 15-minute bulk row becomes per-expiration jobs when the flag is off."""
+    store = MemoryProgressStore()
+    enabled = {"quotes": True, "ohlc": False, "greeks_first_order": False}
+    disabled = {"quotes": False, "ohlc": False, "greeks_first_order": False}
+    first = run_plan([FAR, LATER], DAY, DAY, datasets=["quotes"], queue=store, bulk_15m=enabled)
+    assert first.jobs[0].covered == (FAR, LATER)
+    second = run_plan([FAR, LATER], DAY, DAY, datasets=["quotes"], queue=store, bulk_15m=disabled)
+    assert [job.covered for job in second.jobs] == [None, None]
+    rows = _stored(store, "quotes")
+    assert {(row.expiration, row.status, row.covered) for row in rows} == {
+        (FAR, "pending", None),
+        (LATER, "pending", None),
+    }
+    _no_overlap(rows)
+
+
+def test_single_expiration_replan_preserves_the_open_bulk_remainder() -> None:
+    """A one-expiration plan does not insert a second row for a date the bulk row covers."""
+    store = MemoryProgressStore()
+    run_plan([NEAR, FAR], DAY, DAY, datasets=["eod"], queue=store)
+    result = run_plan([NEAR], DAY, DAY, datasets=["eod"], queue=store)
+    rows = _stored(store, "eod")
+    assert {(row.expiration, row.status, row.covered) for row in rows} == {
+        (NEAR, "pending", None),
+        (FAR, "pending", None),
+    }
+    assert {job.expiration for job in result.jobs} == {NEAR, FAR}
+    _no_overlap(rows)
+
+
+def test_open_bulk_beside_finished_work_does_not_overlap() -> None:
+    """A done expiration stays done, and the open bulk row is expanded instead of kept."""
+    store = MemoryProgressStore()
+    run_plan([NEAR, FAR], DAY, DAY, datasets=["eod"], queue=store)
+    later = PlanJob(dataset=DATASET_EOD, trade_date=DAY, expiration=LATER, interval_s=None, calendar_dte=60)
+    store.sync((later,))
+    store.mark(later, "done", 1)
+    run_plan([NEAR, FAR, LATER], DAY, DAY, datasets=["eod"], queue=store)
+    rows = _stored(store, "eod")
+    assert {(row.expiration, row.status, row.covered) for row in rows} == {
+        (NEAR, "pending", None),
+        (FAR, "pending", None),
+        (LATER, "done", None),
+    }
+    _no_overlap(rows)
+
+
+def test_narrower_plan_keeps_expirations_outside_the_new_bulk_row() -> None:
+    """Dropping an expiration from the plan leaves it queued on its own."""
+    store = MemoryProgressStore()
+    run_plan([NEAR, FAR, LATER], DAY, DAY, datasets=["eod"], queue=store)
+    run_plan([NEAR, FAR], DAY, DAY, datasets=["eod"], queue=store)
+    rows = _stored(store, "eod")
+    by_expiration = {row.expiration: row for row in rows}
+    assert by_expiration[FAR].covered == (NEAR, FAR)
+    assert by_expiration[LATER].covered is None
+    assert by_expiration[LATER].status == "pending"
+    assert NEAR not in by_expiration
+    _no_overlap(rows)
+
+
+def test_finished_bulk_row_survives_a_narrower_plan() -> None:
+    """A done bulk row is not rewritten when a later plan names one of its expirations."""
+    store = MemoryProgressStore()
+    first = run_plan([NEAR, FAR], DAY, DAY, datasets=["eod"], queue=store)
+    store.mark(first.jobs[0], "done", 4)
+    result = run_plan([NEAR], DAY, DAY, datasets=["eod"], queue=store)
+    assert result.jobs == ()
+    rows = _stored(store, "eod")
+    assert [(row.expiration, row.status, row.covered) for row in rows] == [(FAR, "done", (NEAR, FAR))]
+
+
+def test_running_bulk_row_stays_when_the_flag_turns_off() -> None:
+    """A worker already running a bulk request is not replaced by per-expiration rows."""
+    store = MemoryProgressStore()
+    enabled = {"quotes": True, "ohlc": False, "greeks_first_order": False}
+    disabled = {"quotes": False, "ohlc": False, "greeks_first_order": False}
+    first = run_plan([FAR, LATER], DAY, DAY, datasets=["quotes"], queue=store, bulk_15m=enabled)
+    store.mark(first.jobs[0], "running", 0)
+    result = run_plan([FAR, LATER], DAY, DAY, datasets=["quotes"], queue=store, bulk_15m=disabled)
+    assert result.jobs == ()
+    rows = _stored(store, "quotes")
+    assert [(row.expiration, row.status, row.covered) for row in rows] == [(LATER, "running", (FAR, LATER))]
+
+
+class _StrikeCache:
+    """Parent client whose strike cache is already filled."""
+
+    def cached_strikes(self, symbol: str, expiration: date) -> tuple[Decimal, ...] | None:
+        """Return the chain for one expiration.
+
+        Args:
+            symbol: Underlying. Unused.
+            expiration: Expiration to look up.
+
+        Returns:
+            The cached strikes.
+        """
+        del symbol
+        return {NEAR: (Decimal("100"),), FAR: (Decimal("200"),)}[expiration]
+
+
+def test_with_strikes_copies_every_covered_chain() -> None:
+    """A bulk job carries the parent's strike list for each covered expiration."""
+    job = PlanJob(
+        dataset=DATASET_QUOTES,
+        trade_date=DAY,
+        expiration=FAR,
+        interval_s=900,
+        calendar_dte=32,
+        covered=(NEAR, FAR),
+    )
+    bound = _with_strikes(job, cast(ThetaDataClient, _StrikeCache()), 1)
+    assert bound.listed_strikes == (Decimal("200"),)
+    assert dict(bound.listed_chains or ()) == {NEAR: (Decimal("100"),), FAR: (Decimal("200"),)}
+
+
+def test_prefetched_chains_are_not_listed_again() -> None:
+    """A worker uses the attached chains and does not call option/list/strikes."""
+    rows = [
+        _quote(NEAR, "100", OptionRight.CALL, "2022-05-16T09:30:00", "1.00"),
+        _quote(NEAR, "100", OptionRight.PUT, "2022-05-16T09:30:00", "1.20"),
+        _quote(FAR, "200", OptionRight.CALL, "2022-05-16T09:30:00", "2.00"),
+        _quote(FAR, "200", OptionRight.PUT, "2022-05-16T09:30:00", "2.20"),
+        _quote(NEAR, "100", OptionRight.CALL, "2022-05-16T09:45:00", "1.50"),
+        _quote(FAR, "200", OptionRight.CALL, "2022-05-16T09:45:00", "2.50"),
+    ]
+    client = _Chain(rows)
+    job = PlanJob(
+        dataset=DATASET_QUOTES,
+        trade_date=DAY,
+        expiration=FAR,
+        interval_s=900,
+        calendar_dte=32,
+        covered=(NEAR, FAR),
+        listed_strikes=(Decimal("200"),),
+        listed_chains=((NEAR, (Decimal("100"),)), (FAR, (Decimal("200"),))),
+    )
+
+    async def _run() -> list[PendingFact]:
+        found: list[PendingFact] = []
+        async for batch in stream_fact_batches(cast(ThetaDataClient, client), job, 0, 50, RequestMeter()):
+            found.extend(batch)
+        return found
+
+    facts = asyncio.run(_run())
+    assert client.events == [("history", "*")]
+    assert {(fact.contract.expiration, fact.contract.strike) for fact in facts} == {
+        (NEAR, Decimal("100")),
+        (FAR, Decimal("200")),
+    }
 
 
 class _Strike:

@@ -37,6 +37,7 @@ from curator.thetadata.progress import (
     MemoryProgressStore,
     PostgresProgressStore,
     ProgressError,
+    open_progress_engine,
 )
 from curator.thetadata.report import collect_storage, empty_bytes
 from curator.thetadata.upsert import (
@@ -531,8 +532,8 @@ def test_batch_size_defaults_to_fifty_thousand() -> None:
         nightly.make_context("nightly", ["--exact-counts"])
 
 
-def test_reused_worker_engine_skips_pre_ping() -> None:
-    """A sized worker pool does not ping before each fact batch. The default engine does.
+def test_engines_skip_pre_ping() -> None:
+    """Fact, default, and progress engines do not ping before each checkout.
 
     The URL is a dummy postgresql URL. Creating the engine does not connect.
     """
@@ -541,7 +542,10 @@ def test_reused_worker_engine_skips_pre_ping() -> None:
     default = open_engine(url)
     try:
         assert worker.pool._pre_ping is False
-        assert default.pool._pre_ping is True
+        assert default.pool._pre_ping is False
+        with open_progress_engine(url) as progress:
+            assert progress is not None
+            assert progress.pool._pre_ping is False
     finally:
         worker.dispose()
         default.dispose()

@@ -53,6 +53,10 @@ class PlanJob:
             when the parent already fetched them. ``None`` means the worker
             should list them. An empty tuple means the terminal had no strikes.
             Not part of the progress identity.
+        listed_chains: Strike lists the parent already fetched, one pair per
+            expiration. A bulk job carries every covered expiration so the
+            worker does not list them again. ``None`` means nothing was attached.
+            Not part of the progress identity.
         covered: Expirations kept from one ``expiration=*`` response. ``None``
             requests this job's expiration only. The progress key stays
             ``(dataset, trade_date, expiration)``, and ``expiration`` is the
@@ -66,6 +70,7 @@ class PlanJob:
     symbol: str = SYMBOL_SPXW
     calendar_dte: int = 0
     listed_strikes: tuple[Decimal, ...] | None = field(default=None, compare=False, hash=False)
+    listed_chains: tuple[tuple[date, tuple[Decimal, ...]], ...] | None = field(default=None, compare=False, hash=False)
     covered: tuple[date, ...] | None = None
 
     def key(self) -> tuple[str, date, date]:

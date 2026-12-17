@@ -17,7 +17,7 @@ import json
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from datetime import date
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any, Literal, TypeVar
 
 import aiohttp
@@ -1309,7 +1309,7 @@ async def _parsed_history(response: aiohttp.ClientResponse, model: type[Any]) ->
     try:
         async for row in iter_parsed_history(iter_text_lines(_response_chunks(response)), model):
             yield row
-    except (ValueError, UnicodeError, csv.Error) as exc:
+    except (ValueError, UnicodeError, csv.Error, InvalidOperation) as exc:
         raise ThetaDataRequestError("ThetaData row could not be parsed.") from exc
 
 

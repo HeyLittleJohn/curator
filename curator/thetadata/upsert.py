@@ -219,7 +219,7 @@ def open_engine(
     except MigrationError as exc:
         raise LoadError(str(exc)) from None
     if pool_size is None and max_overflow is None:
-        return create_engine(url, echo=False, hide_parameters=True, pool_pre_ping=True)
+        return create_engine(url, echo=False, hide_parameters=True, pool_pre_ping=False)
     return create_engine(
         url,
         echo=False,

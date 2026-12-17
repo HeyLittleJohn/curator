@@ -9,13 +9,16 @@ rejected, and a one-minute chain is the large payload.
 Progress rows stay ``(dataset, date, expiration)``. A bulk row's expiration
 is the latest covered expiration, so newest-first claim order still scans
 ``date DESC, expiration DESC, dataset DESC``. ``covered`` lists every
-expiration that request represents. A later plan does not insert those
-expirations again.
+expiration that request represents.
 
-An older per-expiration queue is left in place when any of its rows are
-already done, empty, or running. Finished expirations are not requested
-again, and unfinished ones stay claimable. When every row in the group is
-still pending or failed, those rows are replaced by the one bulk row.
+Every planned expiration consults that coverage, including a job that is no
+longer eligible for ``expiration=*`` and a plan that names only one expiration.
+A finished or running bulk row is left intact, and its expirations are not
+inserted again. An open bulk row whose coverage still matches the plan is kept.
+Any other open bulk row is deleted and each expiration it listed is queued on
+its own, including expirations the current plan no longer names, so a narrower
+plan cannot drop them. A per-expiration row that is already done, empty, or
+running is not replaced by that expansion.
 """
 
 from __future__ import annotations
@@ -33,8 +36,10 @@ from curator.thetadata.jobs import (
 from curator.thetadata.progress import DONE, EMPTY, FAILED, PENDING, RUNNING, StoredJob
 
 _FINISHED = frozenset({DONE, EMPTY})
+_KEPT = _FINISHED | {RUNNING}
 _OPEN = frozenset({None, PENDING, FAILED})
 _REPLACEABLE = frozenset({PENDING, FAILED})
+_RowKey = tuple[str, date, date]
 
 
 def coalesce_jobs(
@@ -56,33 +61,29 @@ def coalesce_jobs(
         or failed rows that the bulk job replaces. Done, empty, and running
         rows are not deleted.
     """
-    by_key = {(row.dataset, row.trade_date, row.expiration): row for row in stored}
-    covered_by: dict[tuple[str, date, date], StoredJob] = {}
+    by_key = {_row_key(row): row for row in stored}
+    covered_by: dict[_RowKey, StoredJob] = {}
     for row in stored:
         if not row.covered:
             continue
         for expiration in row.covered:
             covered_by[(row.dataset, row.trade_date, expiration)] = row
     grouped: dict[tuple[str, date, int | None], list[PlanJob]] = {}
+    rest: list[PlanJob] = []
     for job in jobs:
         if _eligible(job, bulk_15m):
             grouped.setdefault((job.dataset, job.trade_date, job.interval_s), []).append(job)
-    emitted: set[tuple[str, date, int | None]] = set()
-    out: list[PlanJob] = []
-    drops: set[tuple[str, date, date]] = set()
-    for job in jobs:
-        key = (job.dataset, job.trade_date, job.interval_s)
-        members = grouped.get(key)
-        if members is None:
-            out.append(job)
+        else:
+            rest.append(job)
+    state = _Coalesce(by_key, covered_by)
+    for members in grouped.values():
+        if len(members) < 2:
+            rest.extend(members)
             continue
-        if key in emitted:
-            continue
-        emitted.add(key)
-        replacement, group_drops = _coalesce_group(members, by_key, covered_by)
-        out.extend(replacement)
-        drops.update(group_drops)
-    return tuple(out), tuple(sorted(drops))
+        state.coalesce_group(members)
+    for job in rest:
+        state.consider(job)
+    return tuple(state.out), tuple(sorted(state.drops))
 
 
 def _eligible(job: PlanJob, bulk_15m: Mapping[str, bool]) -> bool:
@@ -122,64 +123,235 @@ def _represent(
     return covered_by.get(job.key())
 
 
-def _coalesce_group(
-    members: Sequence[PlanJob],
-    by_key: Mapping[tuple[str, date, date], StoredJob],
-    covered_by: Mapping[tuple[str, date, date], StoredJob],
-) -> tuple[list[PlanJob], set[tuple[str, date, date]]]:
-    """Coalesce one dataset, session, and interval.
+def _row_key(row: StoredJob) -> _RowKey:
+    """Return the progress identity of a stored row.
 
     Args:
-        members: Per-expiration jobs in that group.
-        by_key: Direct progress rows.
-        covered_by: Bulk coverage index.
+        row: Stored progress row.
 
     Returns:
-        Jobs to sync and pending or failed keys to delete.
+        ``(dataset, trade_date, expiration)``.
     """
-    if len(members) < 2:
-        return list(members), set()
-    reps = [_represent(job, by_key, covered_by) for job in members]
-    statuses = [rep.status if rep is not None else None for rep in reps]
-    if all(status in _OPEN for status in statuses):
-        return _replace_open_group(members, reps)
-    return _keep_partial_group(members, reps), set()
+    return (row.dataset, row.trade_date, row.expiration)
 
 
-def _replace_open_group(
-    members: Sequence[PlanJob],
-    reps: Sequence[StoredJob | None],
-) -> tuple[list[PlanJob], set[tuple[str, date, date]]]:
-    """Replace an unfinished group with one bulk job, or keep an existing one.
+def _plain(row: StoredJob, expiration: date) -> PlanJob:
+    """Build a per-expiration job for one date a bulk row used to cover.
 
     Args:
-        members: Per-expiration jobs. At least two.
-        reps: Stored row for each member, if any.
+        row: Open bulk row being expanded.
+        expiration: One expiration from ``row.covered``.
 
     Returns:
-        One bulk job, and the pending or failed keys it replaces. An existing
-        bulk row with the same coverage is kept and nothing is deleted.
+        A job with no ``covered`` list.
     """
-    covered = tuple(sorted(job.expiration for job in members))
-    lead = covered[-1]
-    head = members[0]
-    existing = _same_bulk(reps, covered, lead)
-    if existing is not None:
-        return [_as_job(existing)], set()
-    drops: set[tuple[str, date, date]] = set()
-    for rep in reps:
-        if rep is not None and rep.status in _REPLACEABLE:
-            drops.add((rep.dataset, rep.trade_date, rep.expiration))
-    bulk = PlanJob(
-        dataset=head.dataset,
-        trade_date=head.trade_date,
-        expiration=lead,
-        interval_s=head.interval_s,
+    return PlanJob(
+        dataset=row.dataset,
+        trade_date=row.trade_date,
+        expiration=expiration,
+        interval_s=row.interval_s,
         symbol=SYMBOL_SPXW,
-        calendar_dte=calendar_dte(head.trade_date, lead),
-        covered=covered,
+        calendar_dte=calendar_dte(row.trade_date, expiration),
     )
-    return [bulk], drops
+
+
+class _Coalesce:
+    """One session's coalesce, including rows a bulk flag no longer groups."""
+
+    def __init__(self, by_key: Mapping[_RowKey, StoredJob], covered_by: Mapping[_RowKey, StoredJob]) -> None:
+        """Store the progress indexes.
+
+        Args:
+            by_key: Rows keyed by their own expiration.
+            covered_by: Bulk rows keyed by each expiration they list.
+        """
+        self._by_key = by_key
+        self._covered_by = covered_by
+        self.out: list[PlanJob] = []
+        self.drops: set[_RowKey] = set()
+        self._emitted: set[_RowKey] = set()
+        self._satisfied: set[_RowKey] = set()
+
+    def coalesce_group(self, members: Sequence[PlanJob]) -> None:
+        """Coalesce one eligible group of at least two expirations.
+
+        Args:
+            members: Per-expiration jobs for one dataset, session, and interval.
+
+        Returns:
+            None. Jobs and drops are recorded on this coalesce.
+        """
+        reps = [_represent(job, self._by_key, self._covered_by) for job in members]
+        statuses = [rep.status if rep is not None else None for rep in reps]
+        covered = tuple(sorted(job.expiration for job in members))
+        if all(status in _OPEN for status in statuses):
+            self._replace_open(members, reps, covered)
+            return
+        self._keep_partial(members, reps)
+
+    def consider(self, job: PlanJob) -> None:
+        """Resolve one job that is not part of a new bulk group.
+
+        Args:
+            job: A per-expiration plan job. It may already be inside a bulk row.
+
+        Returns:
+            None.
+        """
+        if job.key() in self._satisfied:
+            return
+        bulk = self._covered_by.get(job.key())
+        if bulk is not None and bulk.covered:
+            if bulk.status in _KEPT:
+                self._emit_stored(bulk)
+                return
+            if bulk.status in _REPLACEABLE:
+                self._expand_open(bulk, None)
+                return
+        direct = self._by_key.get(job.key())
+        if direct is not None and direct.status in _KEPT:
+            self._emit_stored(direct)
+            return
+        self._add(job)
+
+    def _replace_open(
+        self,
+        members: Sequence[PlanJob],
+        reps: Sequence[StoredJob | None],
+        covered: tuple[date, ...],
+    ) -> None:
+        """Replace an unfinished group, or keep a bulk row with the same coverage.
+
+        Args:
+            members: Planned expirations. At least two.
+            reps: Stored row for each member, if any.
+            covered: Those expirations, sorted.
+
+        Returns:
+            None.
+        """
+        lead = covered[-1]
+        existing = _same_bulk(reps, covered, lead)
+        if existing is not None:
+            self._emit_stored(existing)
+            for rep in reps:
+                if rep is None or _row_key(rep) == _row_key(existing):
+                    continue
+                if rep.status in _REPLACEABLE:
+                    self.drops.add(_row_key(rep))
+            return
+        seen: set[_RowKey] = set()
+        for rep in reps:
+            if rep is None or not rep.covered or _row_key(rep) in seen:
+                continue
+            seen.add(_row_key(rep))
+            if rep.status in _KEPT:
+                self._emit_stored(rep)
+            elif rep.status in _REPLACEABLE:
+                self._expand_open(rep, set(covered))
+        for rep in reps:
+            if rep is not None and not rep.covered and rep.status in _REPLACEABLE:
+                self.drops.add(_row_key(rep))
+        head = members[0]
+        self._add(
+            PlanJob(
+                dataset=head.dataset,
+                trade_date=head.trade_date,
+                expiration=lead,
+                interval_s=head.interval_s,
+                symbol=SYMBOL_SPXW,
+                calendar_dte=calendar_dte(head.trade_date, lead),
+                covered=covered,
+            )
+        )
+
+    def _keep_partial(self, members: Sequence[PlanJob], reps: Sequence[StoredJob | None]) -> None:
+        """Keep finished work and expand an open bulk row that overlaps it.
+
+        Args:
+            members: Planned expirations.
+            reps: Stored row for each, if any.
+
+        Returns:
+            None.
+        """
+        for job, rep in zip(members, reps, strict=True):
+            if job.key() in self._satisfied:
+                continue
+            if rep is not None and rep.covered and rep.status in _KEPT:
+                self._emit_stored(rep)
+                continue
+            if rep is not None and rep.covered and rep.status in _REPLACEABLE:
+                self._expand_open(rep, None)
+                continue
+            if rep is not None and rep.status in _KEPT:
+                self._emit_stored(rep)
+                continue
+            self._add(job)
+
+    def _expand_open(self, row: StoredJob, keep: set[date] | None) -> None:
+        """Delete an open bulk row and queue the expirations it must not lose.
+
+        Args:
+            row: Pending or failed bulk row.
+            keep: Expirations the caller will cover with a replacement bulk job.
+                ``None`` queues every covered expiration on its own.
+
+        Returns:
+            None.
+        """
+        key = _row_key(row)
+        if row.status not in _REPLACEABLE or key in self.drops:
+            if row.status in _KEPT:
+                self._emit_stored(row)
+            return
+        self.drops.add(key)
+        for expiration in row.covered or ():
+            ident = (row.dataset, row.trade_date, expiration)
+            if keep is not None and expiration in keep:
+                self._satisfied.add(ident)
+                continue
+            direct = self._by_key.get(ident)
+            if direct is not None and _row_key(direct) != key and direct.status in _KEPT:
+                self._emit_stored(direct)
+                continue
+            if ident in self._satisfied:
+                continue
+            self._add(_plain(row, expiration))
+
+    def _emit_stored(self, row: StoredJob) -> None:
+        """Queue the job a progress row already is.
+
+        Args:
+            row: Stored row to leave in place.
+
+        Returns:
+            None.
+        """
+        self._add(_as_job(row))
+
+    def _add(self, job: PlanJob) -> None:
+        """Record one job and the expirations it satisfies.
+
+        Args:
+            job: Job to sync.
+
+        Returns:
+            None.
+        """
+        if job.covered:
+            if job.key() in self._emitted:
+                return
+            self._emitted.add(job.key())
+            self.out.append(job)
+            for expiration in job.covered:
+                self._satisfied.add((job.dataset, job.trade_date, expiration))
+            return
+        if job.key() in self._satisfied or job.key() in self._emitted:
+            return
+        self._emitted.add(job.key())
+        self._satisfied.add(job.key())
+        self.out.append(job)
 
 
 def _same_bulk(reps: Sequence[StoredJob | None], covered: tuple[date, ...], lead: date) -> StoredJob | None:
@@ -200,32 +372,6 @@ def _same_bulk(reps: Sequence[StoredJob | None], covered: tuple[date, ...], lead
     if row.expiration == lead and tuple(sorted(row.covered or ())) == covered:
         return row
     return None
-
-
-def _keep_partial_group(members: Sequence[PlanJob], reps: Sequence[StoredJob | None]) -> list[PlanJob]:
-    """Keep per-expiration work when the group is partly finished or running.
-
-    Args:
-        members: Planned expirations.
-        reps: Stored row for each, if any.
-
-    Returns:
-        Jobs to sync. A finished bulk row is emitted once. An expiration that
-        bulk row already covers is not inserted again. A missing or still-open
-        expiration stays a per-expiration job.
-    """
-    out: list[PlanJob] = []
-    seen: set[tuple[str, date, date]] = set()
-    for job, rep in zip(members, reps, strict=True):
-        if rep is not None and rep.status in _FINISHED | {RUNNING}:
-            key = (rep.dataset, rep.trade_date, rep.expiration)
-            if key in seen:
-                continue
-            seen.add(key)
-            out.append(_as_job(rep))
-            continue
-        out.append(job)
-    return out
 
 
 def _as_job(row: StoredJob) -> PlanJob:

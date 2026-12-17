@@ -1950,4 +1950,4 @@ def _create_engine(url: str) -> Engine:
     """
     from sqlalchemy import create_engine
 
-    return create_engine(url, echo=False, hide_parameters=True, pool_pre_ping=True)
+    return create_engine(url, echo=False, hide_parameters=True, pool_pre_ping=False)
