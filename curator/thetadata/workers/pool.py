@@ -28,6 +28,7 @@ from aiomultiprocess.types import Queue, QueueID, TaskID, TracebackStr
 
 from curator.thetadata.client.errors import sanitize_text
 from curator.thetadata.config import BackfillMode, Settings
+from curator.thetadata.exceptions import configure_thetadata_logging
 from curator.thetadata.limits import (
     ACCOUNT_CONCURRENCY as ACCOUNT_CONCURRENCY,
 )
@@ -78,10 +79,17 @@ class WorkerResult:
 def install_worker_limits(slots: AdaptiveGate, cooldown: Synchronized[float]) -> None:
     """Install the parent's request gate and 429 cooldown in a worker.
 
+    Spawned workers start with a fresh logging configuration, so this also
+    turns on ``curator.thetadata`` INFO logs in the worker process.
+
     Args:
         slots: Gate created in the parent and passed through pool initargs.
         cooldown: Shared 429 deadline created in the parent.
+
+    Returns:
+        None.
     """
+    configure_thetadata_logging()
     install_request_slots(slots)
     install_rate_limit_cooldown(cooldown)
 

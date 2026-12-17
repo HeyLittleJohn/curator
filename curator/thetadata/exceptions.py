@@ -1,20 +1,24 @@
-"""ThetaData errors.
+"""ThetaData errors and the daily curator log.
 
 This module stays free of the client and the worker pool so either side can
 import it while the other is still loading. Every message goes through
 ``sanitize_text`` so a response body cannot carry a database URL or password.
 Tracebacks written to the log are redacted the same way and keep their lines.
+``configure_thetadata_logging`` sends ``curator.thetadata`` INFO records to
+that same file during a backfill.
 """
 
 from __future__ import annotations
 
 import logging
+import os
 import re
 import traceback
 from datetime import date
 from pathlib import Path
 
 _LOG_ATTACHED = False
+_LOG_FORMAT = "%(asctime)s %(levelname)s %(message)s"
 
 _SECRET_TEXT = re.compile(
     r"(?i)("
@@ -92,8 +96,81 @@ def _redact(text: str) -> str:
     return _SECRET_TEXT.sub("[redacted]", scrubbed).replace("\r\n", "\n").replace("\r", "\n")
 
 
+def thetadata_log_path() -> Path:
+    """Return today's curator log file.
+
+    Returns:
+        ``~/curator/.logs/curator_YYYY-MM-DD.log``. The directory is created
+        when a handler is attached, not here.
+    """
+    return Path.home() / "curator" / ".logs" / f"curator_{date.today():%Y-%m-%d}.log"
+
+
+def configure_thetadata_logging() -> None:
+    """Write ``curator.thetadata`` INFO logs to today's curator log file.
+
+    The handler is attached to ``curator.thetadata`` only. Child loggers,
+    including stage timings and the adaptive concurrency gate, propagate to
+    it. The root logger and third-party loggers are left alone, so
+    sqlalchemy, aiohttp, and urllib3 are not raised to INFO. A second call
+    in this process does not add another handler. Spawned workers do not
+    inherit this configuration and call it again from their initializer.
+
+    Returns:
+        None.
+    """
+    global _LOG_ATTACHED
+    logger = logging.getLogger("curator.thetadata")
+    _attach_thetadata_file(logger)
+    if logger.level == logging.NOTSET or logger.level > logging.INFO:
+        logger.setLevel(logging.INFO)
+    logger.propagate = False
+    _LOG_ATTACHED = True
+
+
+def _attach_thetadata_file(logger: logging.Logger) -> None:
+    """Attach the daily file handler when this process does not have it yet.
+
+    Args:
+        logger: The ``curator.thetadata`` logger.
+
+    Returns:
+        None. The handler formats each line with a timestamp and a level.
+    """
+    path = thetadata_log_path()
+    if _log_file_handler(logger, path) is not None:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handler = logging.FileHandler(path)
+    handler.setFormatter(logging.Formatter(_LOG_FORMAT))
+    logger.addHandler(handler)
+
+
+def _log_file_handler(logger: logging.Logger, path: Path) -> logging.FileHandler | None:
+    """Return the handler already writing to ``path``.
+
+    Args:
+        logger: The ``curator.thetadata`` logger.
+        path: Daily log file.
+
+    Returns:
+        The matching file handler, or ``None`` when this process has not
+        opened that file yet.
+    """
+    expected = os.path.abspath(path)
+    for handler in logger.handlers:
+        if isinstance(handler, logging.FileHandler) and os.path.abspath(handler.baseFilename) == expected:
+            return handler
+    return None
+
+
 def _ensure_log_file(logger: logging.Logger) -> None:
     """Attach one file handler for sanitized theta tracebacks.
+
+    A backfill that already enabled INFO logs keeps that level, so a later
+    traceback does not hide stage timings. Otherwise the logger accepts
+    ERROR, which is what plan failures need. Propagation is turned off so
+    the traceback is not also written to stderr.
 
     Args:
         logger: The ``curator.thetadata`` logger.
@@ -104,12 +181,9 @@ def _ensure_log_file(logger: logging.Logger) -> None:
     global _LOG_ATTACHED
     if _LOG_ATTACHED:
         return
-    path = Path.home() / "curator" / ".logs" / f"curator_{date.today():%Y-%m-%d}.log"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    handler = logging.FileHandler(path)
-    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
-    logger.addHandler(handler)
-    logger.setLevel(logging.ERROR)
+    _attach_thetadata_file(logger)
+    if logger.level == logging.NOTSET or logger.level > logging.ERROR:
+        logger.setLevel(logging.ERROR)
     logger.propagate = False
     _LOG_ATTACHED = True
 

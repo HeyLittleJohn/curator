@@ -359,6 +359,9 @@ def _run_load(
 ) -> None:
     """Run a backfill or a single day and print counts.
 
+    ``curator.thetadata`` INFO logs, including stage timings and concurrency
+    changes, are written to today's curator log before the run starts.
+
     Args:
         start: First ``YYYY-MM-DD``.
         end: Last ``YYYY-MM-DD``.
@@ -387,6 +390,7 @@ def _run_load(
 
     from curator.thetadata.backfill import run_backfill
     from curator.thetadata.config import Settings
+    from curator.thetadata.exceptions import configure_thetadata_logging
     from curator.thetadata.progress import parse_claim_order
     from curator.thetadata.report import format_load_report
 
@@ -395,6 +399,7 @@ def _run_load(
     settings = Settings(_env_file=None, api_base_url=api_url, database_url=None, worker_count=workers)
     try:
         chosen = parse_claim_order(order)
+        configure_thetadata_logging()
         lock_env = os.environ.get("THETADATA_LOCK_PATH", "").strip()
         report = asyncio.run(
             run_backfill(
