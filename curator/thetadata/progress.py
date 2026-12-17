@@ -41,7 +41,7 @@ from sqlalchemy.sql.dml import Insert
 
 from curator.thetadata.config import THETA_SCHEMA
 from curator.thetadata.identity import calendar_dte
-from curator.thetadata.jobs import DATASET_NAMES, SYMBOL_SPXW, PlanJob
+from curator.thetadata.jobs import DATASET_NAMES, SYMBOL_SPXW, PlanJob, decode_covered, encode_covered
 from curator.thetadata.partitions import quote_ident
 
 PENDING = "pending"
@@ -71,6 +71,7 @@ _PROGRESS = table(
     Column("status", String),
     Column("row_count", Integer),
     Column("interval_s", SmallInteger),
+    Column("covered", String),
     schema=THETA_SCHEMA,
 )
 
@@ -113,6 +114,28 @@ class RangeCensus:
     done: int = 0
     failed: int = 0
     empty: int = 0
+
+
+@dataclass(frozen=True)
+class StoredJob:
+    """One progress row the planner can coalesce.
+
+    Args:
+        dataset: Dataset name.
+        trade_date: Session date.
+        expiration: Progress-key expiration. For a bulk row this is the latest
+            expiration in ``covered``.
+        status: Current status.
+        interval_s: Stored bar length, or ``None`` for a daily dataset.
+        covered: Expirations a bulk row stands for. ``None`` is one expiration.
+    """
+
+    dataset: str
+    trade_date: date
+    expiration: date
+    status: str
+    interval_s: int | None
+    covered: tuple[date, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -259,6 +282,33 @@ class ProgressQueue(Protocol):
             row_count: Non-negative row count.
             error: Failure text. Stored only when ``status`` is ``failed``,
                 after secrets are removed. Any other status clears it.
+        """
+        ...
+
+    def stored_jobs(self, *, start: date, end: date, datasets: Sequence[str]) -> list[StoredJob]:
+        """Return every progress row in a session range.
+
+        Args:
+            start: First session date, inclusive.
+            end: Last session date, inclusive.
+            datasets: Datasets to include.
+
+        Returns:
+            Stored rows. Order is not significant. ``covered`` is set on bulk rows.
+        """
+        ...
+
+    def drop_open_rows(self, keys: Sequence[tuple[str, date, date]]) -> int:
+        """Delete pending and failed rows for these keys.
+
+        Done, empty, and running rows stay, so a coalesce cannot drop finished
+        work or a job a worker is already running.
+
+        Args:
+            keys: ``(dataset, trade_date, expiration)`` identities.
+
+        Returns:
+            How many rows were deleted.
         """
         ...
 
@@ -409,6 +459,7 @@ def _job_from_row(
     trade_date: date,
     expiration: date,
     interval_s: int | None,
+    covered: tuple[date, ...] | None = None,
 ) -> PlanJob:
     """Build a job from progress columns.
 
@@ -417,6 +468,7 @@ def _job_from_row(
         trade_date: Session date.
         expiration: Expiration date.
         interval_s: Stored bar length.
+        covered: Expirations a bulk row stands for. ``None`` is one expiration.
 
     Returns:
         A picklable job. The symbol is SPXW.
@@ -424,11 +476,26 @@ def _job_from_row(
     return PlanJob(
         dataset=dataset,
         trade_date=trade_date,
-        expiration=expiration,
+        expiration=_as_date(expiration),
         interval_s=interval_s,
         symbol=SYMBOL_SPXW,
-        calendar_dte=calendar_dte(trade_date, expiration),
+        calendar_dte=calendar_dte(_as_date(trade_date), _as_date(expiration)),
+        covered=covered,
     )
+
+
+def _covered_from(row: Mapping[str, object]) -> tuple[date, ...] | None:
+    """Read ``covered`` from a progress row mapping.
+
+    Args:
+        row: A claim or listing row. Older fakes omit the column.
+
+    Returns:
+        Decoded expirations, or ``None`` when the column is absent or null.
+    """
+    if "covered" not in row:
+        return None
+    return decode_covered(row["covered"])
 
 
 def parse_claim_order(order: str) -> str:
@@ -599,7 +666,8 @@ RETURNING progress.dataset,
           progress."date" AS trade_date,
           progress.expiration,
           progress.interval_s,
-          progress.row_count
+          progress.row_count,
+          progress.covered
 """
 
 
@@ -615,6 +683,7 @@ class _MemoryRow:
     row_count: int
     updated_at: datetime
     error: str | None = None
+    covered: tuple[date, ...] | None = None
 
     def snapshot(self) -> ProgressSnapshot:
         """Return the immutable view used by ``classify_job``.
@@ -635,7 +704,13 @@ class _MemoryRow:
         Returns:
             A ``PlanJob`` with calendar DTE filled in.
         """
-        return _job_from_row(self.dataset, self.trade_date, self.expiration, self.interval_s)
+        return _job_from_row(
+            self.dataset,
+            self.trade_date,
+            self.expiration,
+            self.interval_s,
+            self.covered,
+        )
 
 
 def _memory_pending(
@@ -933,6 +1008,55 @@ class MemoryProgressStore:
             rows.sort(key=lambda row: (row.trade_date, row.expiration, row.dataset))
             return [row.to_job() for row in rows]
 
+    def stored_jobs(self, *, start: date, end: date, datasets: Sequence[str]) -> list[StoredJob]:
+        """Return every progress row in a session range.
+
+        Args:
+            start: First session date, inclusive.
+            end: Last session date, inclusive.
+            datasets: Datasets to include.
+
+        Returns:
+            Stored rows. Order is not significant.
+
+        Raises:
+            ProgressError: A dataset name is unknown.
+        """
+        allowed = set(_check_datasets(datasets))
+        with self._lock:
+            return [
+                StoredJob(
+                    dataset=row.dataset,
+                    trade_date=row.trade_date,
+                    expiration=row.expiration,
+                    status=row.status,
+                    interval_s=row.interval_s,
+                    covered=row.covered,
+                )
+                for row in self._rows.values()
+                if row.dataset in allowed and start <= row.trade_date <= end
+            ]
+
+    def drop_open_rows(self, keys: Sequence[tuple[str, date, date]]) -> int:
+        """Delete pending and failed rows for these keys.
+
+        Args:
+            keys: Progress identities. Done, empty, and running rows stay.
+
+        Returns:
+            How many rows were deleted.
+        """
+        dropped = 0
+        with self._lock:
+            for key in keys:
+                row = self._rows.get(key)
+                if row is None or row.status not in {PENDING, FAILED}:
+                    continue
+                del self._rows[key]
+                dropped += 1
+            self.writes += dropped
+        return dropped
+
     def set_updated_at(self, job: PlanJob, updated_at: datetime) -> None:
         """Set the row clock.
 
@@ -983,6 +1107,7 @@ class MemoryProgressStore:
                 interval_s=job.interval_s,
                 row_count=0,
                 updated_at=now,
+                covered=job.covered,
             )
             stats["inserted"] += 1
             stats["writes"] += 1
@@ -1194,7 +1319,16 @@ class PostgresProgressStore:
             params["end"] = end
         statement = claim_sql(start=start, end=end, datasets=names, order=chosen)
         rows = self._connection.execute(text(statement), params).mappings().all()
-        jobs = [_job_from_row(row["dataset"], row["trade_date"], row["expiration"], row["interval_s"]) for row in rows]
+        jobs = [
+            _job_from_row(
+                row["dataset"],
+                _as_date(row["trade_date"]),
+                _as_date(row["expiration"]),
+                row["interval_s"],
+                _covered_from(row),
+            )
+            for row in rows
+        ]
         jobs.sort(key=lambda job: claim_rank(job.trade_date, job.expiration, job.dataset, job.interval_s, chosen))
         return jobs
 
@@ -1376,7 +1510,7 @@ class PostgresProgressStore:
             self._connection.execute(
                 text(
                     f"""
-                    SELECT dataset, "date" AS trade_date, expiration, interval_s
+                    SELECT dataset, "date" AS trade_date, expiration, interval_s, covered
                     FROM {_SCHEMA}.progress
                     WHERE status = '{PENDING}'
                       AND "date" BETWEEN :start AND :end
@@ -1389,7 +1523,92 @@ class PostgresProgressStore:
             .mappings()
             .all()
         )
-        return [_job_from_row(row["dataset"], row["trade_date"], row["expiration"], row["interval_s"]) for row in rows]
+        return [
+            _job_from_row(
+                row["dataset"],
+                _as_date(row["trade_date"]),
+                _as_date(row["expiration"]),
+                row["interval_s"],
+                _covered_from(row),
+            )
+            for row in rows
+        ]
+
+    def stored_jobs(self, *, start: date, end: date, datasets: Sequence[str]) -> list[StoredJob]:
+        """Return every progress row in a session range.
+
+        Args:
+            start: First session date, inclusive.
+            end: Last session date, inclusive.
+            datasets: Datasets to include.
+
+        Returns:
+            Stored rows. Order is not significant.
+
+        Raises:
+            ProgressError: A dataset name is unknown.
+        """
+        names = _check_datasets(datasets)
+        rows = (
+            self._connection.execute(
+                text(
+                    f"""
+                    SELECT dataset, "date" AS trade_date, expiration, status, interval_s, covered
+                    FROM {_SCHEMA}.progress
+                    WHERE "date" BETWEEN :start AND :end
+                      AND {_dataset_in(names)}
+                    """
+                ),
+                {"start": start, "end": end},
+            )
+            .mappings()
+            .all()
+        )
+        return [
+            StoredJob(
+                dataset=str(row["dataset"]),
+                trade_date=_as_date(row["trade_date"]),
+                expiration=_as_date(row["expiration"]),
+                status=str(row["status"]),
+                interval_s=row["interval_s"],
+                covered=_covered_from(row),
+            )
+            for row in rows
+        ]
+
+    def drop_open_rows(self, keys: Sequence[tuple[str, date, date]]) -> int:
+        """Delete pending and failed rows for these keys.
+
+        Args:
+            keys: Progress identities. Done, empty, and running rows stay.
+
+        Returns:
+            How many rows were deleted.
+        """
+        unique = list(dict.fromkeys(keys))
+        if not unique:
+            return 0
+        values: list[str] = []
+        params: dict[str, object] = {}
+        for index, (dataset, trade_date, expiration) in enumerate(unique):
+            values.append(
+                f"(CAST(:dataset_{index} AS text), "
+                f"CAST(:trade_date_{index} AS date), "
+                f"CAST(:expiration_{index} AS date))"
+            )
+            params[f"dataset_{index}"] = dataset
+            params[f"trade_date_{index}"] = trade_date
+            params[f"expiration_{index}"] = expiration
+        statement = f"""
+            DELETE FROM {_SCHEMA}.progress AS progress
+            USING (VALUES {", ".join(values)}) AS batch(dataset, trade_date, expiration)
+            WHERE progress.dataset = batch.dataset
+              AND progress."date" = batch.trade_date
+              AND progress.expiration = batch.expiration
+              AND progress.status IN ('{PENDING}', '{FAILED}')
+            RETURNING progress.dataset
+        """
+        return len(self._connection.execute(text(statement), params).fetchall())
 
     def set_updated_at(self, job: PlanJob, updated_at: datetime) -> None:
         """Set the row clock.
@@ -1486,6 +1705,7 @@ class PostgresProgressStore:
                         "status": PENDING,
                         "row_count": 0,
                         "interval_s": job.interval_s,
+                        "covered": encode_covered(job.covered),
                     }
                     for job in batch
                 ],
@@ -1744,4 +1964,4 @@ def _create_engine(url: str) -> Engine:
     """
     from sqlalchemy import create_engine
 
-    return create_engine(url, echo=False, hide_parameters=True, pool_pre_ping=True)
+    return create_engine(url, echo=False, hide_parameters=True, pool_pre_ping=False)

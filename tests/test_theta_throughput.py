@@ -7,30 +7,37 @@ runs a backfill against a real database.
 from __future__ import annotations
 
 import asyncio
+import os
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
+from typing import cast
 
 import aiohttp.web as web
 import pytest
+from aiomultiprocess.types import ProxyException
 
-from curator.thetadata.backfill import _claim_loop, run_backfill
+from curator.thetadata import backfill as backfill_mod
+from curator.thetadata.backfill import _Ahead, _claim_loop, _ParentRequests, _plan_ahead, run_backfill
+from curator.thetadata.circuit import FailureCircuit
 from curator.thetadata.client.http import ThetaDataClient
 from curator.thetadata.client.rows import ContractRow
 from curator.thetadata.config import Settings
-from curator.thetadata.exceptions import ThetaDataRateLimitError
+from curator.thetadata.exceptions import ThetaDataCircuitOpenError, ThetaDataRateLimitError
 from curator.thetadata.jobs import PlanJob
 from curator.thetadata.limits import (
     AimdState,
     account_request_slot,
     aimd_on_failure,
     aimd_on_window,
+    rate_limit_cooldown,
     request_slots,
     reset_request_slots,
 )
-from curator.thetadata.progress import DONE, FAILED, ORDER_NEWEST, MemoryProgressStore
+from curator.thetadata.progress import DONE, FAILED, ORDER_NEWEST, MemoryProgressStore, ProgressQueue
 from curator.thetadata.workers.load import JobOutcome
+from curator.thetadata.workers.pool import ThetaPool, install_worker_limits
 
 Handler = Callable[[web.Request], Awaitable[web.StreamResponse]]
 _DAY = date(2024, 1, 2)
@@ -216,6 +223,8 @@ def test_aimd_backs_off_on_429_timeout_and_latency_without_passing_the_floor() -
     )
     assert held.reason == "latency"
     assert held.state.limit == 4
+    assert held.state.baseline_latency == 0.20
+    assert held.state.baseline_rps == 8.0
     above = _state(limit=6, proven=6, baseline_rps=10.0, baseline_latency=0.10)
     down = aimd_on_window(
         above,
@@ -641,3 +650,387 @@ def test_the_next_session_is_planned_while_the_first_job_runs(
     )
     assert report.jobs_failed == 0
     assert len(seen) == 3
+
+
+def test_a_slow_window_below_the_floor_becomes_the_new_baseline() -> None:
+    """A fast baseline must not pin the gate after the cap has been cut."""
+    cut = _state(limit=2, proven=2, baseline_rps=50.0, baseline_latency=0.01)
+    refreshed = aimd_on_window(
+        cut,
+        rps=4.0,
+        median_latency=0.40,
+        rate_limits=0,
+        timeouts=0,
+        now=10.0,
+        latency_ratio=1.2,
+        cooldown_s=30.0,
+    )
+    assert refreshed.reason == "latency"
+    assert refreshed.state.limit == 2
+    assert refreshed.state.baseline_latency == 0.40
+    assert refreshed.state.baseline_rps == 4.0
+    climbed = aimd_on_window(
+        refreshed.state,
+        rps=4.0,
+        median_latency=0.40,
+        rate_limits=0,
+        timeouts=0,
+        now=refreshed.state.cooldown_until,
+        latency_ratio=1.2,
+        cooldown_s=30.0,
+    )
+    assert climbed.reason == "probe"
+    assert climbed.state.limit == 3
+
+
+def test_release_pid_returns_a_slot_the_holder_cannot_release() -> None:
+    """A reaped process id gives its slots back to the gate."""
+    gate = request_slots(2, ceiling=2)
+    assert gate.acquire(block=False) is True
+    assert gate.inflight == 1
+    assert gate.release_pid(os.getpid()) == 1
+    assert gate.inflight == 0
+    assert gate.acquire(block=False) is True
+    gate.release()
+    assert gate.inflight == 0
+
+
+def test_cancelling_a_slot_wait_does_not_leak_the_slot() -> None:
+    """A wait cancelled while the only slot is busy leaves that one slot held."""
+
+    async def _run() -> None:
+        """Hold the only slot, cancel a second waiter, and check the count.
+
+        Returns:
+            None.
+        """
+        request_slots(1, ceiling=1)
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def _hold() -> None:
+            """Hold the slot until ``release`` is set.
+
+            Returns:
+                None.
+            """
+            async with account_request_slot(1):
+                started.set()
+                await release.wait()
+
+        holder = asyncio.create_task(_hold())
+        await started.wait()
+        blocked = asyncio.create_task(_hold())
+        await asyncio.sleep(0.05)
+        blocked.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await blocked
+        assert request_slots(1).inflight == 1
+        release.set()
+        await holder
+        assert request_slots(1).inflight == 0
+
+    asyncio.run(_run())
+
+
+def test_a_session_published_during_an_empty_claim_is_still_downloaded(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An empty claim that races a publish claims that session on the next look."""
+    store = MemoryProgressStore()
+    job = _plan(_NEAR)
+    pipeline = _Ahead(plan_ahead=2)
+    pipeline.active = 1
+    pipeline.remaining[job.trade_date] = 1
+    calls = {"n": 0}
+    real = backfill_mod._take_jobs
+
+    def _stale(
+        database_url: str | None,
+        queue: ProgressQueue | None,
+        engine: object,
+        count: int,
+        start: date,
+        end: date,
+        datasets: Sequence[str],
+        order: str,
+        pipeline_arg: _Ahead | None = None,
+    ) -> list[PlanJob]:
+        """Return nothing once, after publishing the job the claim missed.
+
+        Args:
+            database_url: Unused on the first call.
+            queue: Unused on the first call.
+            engine: Unused on the first call.
+            count: Unused on the first call.
+            start: Unused on the first call.
+            end: Unused on the first call.
+            datasets: Unused on the first call.
+            order: Unused on the first call.
+            pipeline_arg: Unused on the first call.
+
+        Returns:
+            An empty list the first time, then the real claim.
+        """
+        calls["n"] += 1
+        if calls["n"] == 1:
+            store.sync([job])
+            with pipeline.lock:
+                pipeline.remaining[job.trade_date] = 1
+                pipeline.active = 1
+                pipeline.generation += 1
+                pipeline.planner_done = True
+            return []
+        from sqlalchemy.engine import Engine
+
+        progress_engine = engine if isinstance(engine, Engine) or engine is None else None
+        return real(
+            database_url,
+            queue,
+            progress_engine,
+            count,
+            start,
+            end,
+            datasets,
+            order,
+            pipeline_arg,
+        )
+
+    monkeypatch.setattr(backfill_mod, "_take_jobs", _stale)
+
+    async def _process(batch: Sequence[PlanJob]) -> list[JobOutcome]:
+        """Finish the one claimed job.
+
+        Args:
+            batch: Jobs the claim loop handed over.
+
+        Returns:
+            A done outcome for each job.
+        """
+        return [_done(item) for item in batch]
+
+    outcomes = asyncio.run(
+        _claim_loop(
+            database_url=None,
+            queue=store,
+            start=_DAY,
+            end=_DAY,
+            datasets=["quotes"],
+            limit=1,
+            process=_process,
+            order=ORDER_NEWEST,
+            pipeline=pipeline,
+        )
+    )
+    assert calls["n"] >= 2
+    assert [item.status for item in outcomes] == [DONE]
+    assert store.census(start=_DAY, end=_DAY, datasets=["quotes"]).done == 1
+
+
+def test_a_planner_failure_stops_claiming(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A listing error sets the stop flag before the claim loop can take another day."""
+
+    async def _boom(*_args: object, **_kwargs: object) -> None:
+        """Raise the circuit error from session preparation.
+
+        Args:
+            _args: Unused planner arguments.
+            _kwargs: Unused planner arguments.
+
+        Returns:
+            Never.
+
+        Raises:
+            ThetaDataCircuitOpenError: Always.
+        """
+        raise ThetaDataCircuitOpenError("listing")
+
+    monkeypatch.setattr(backfill_mod, "_prepare_session", _boom)
+    pipeline = _Ahead(plan_ahead=2)
+    day = date(2024, 1, 2)
+
+    async def _run() -> None:
+        """Plan one session that fails before it is published.
+
+        Returns:
+            None.
+        """
+        with pytest.raises(ThetaDataCircuitOpenError):
+            await _plan_ahead(
+                pipeline,
+                cast(ThetaDataClient, object()),
+                days=(day,),
+                expirations=(),
+                effective_end=day,
+                database_url=None,
+                queue=MemoryProgressStore(),
+                datasets=("eod",),
+                max_dte=None,
+                near_dte=7,
+                weekly_dte=14,
+                standard_dte=45,
+                roll_in_dte=21,
+                strike_range=None,
+                tally=_ParentRequests(),
+                circuit=FailureCircuit(2),
+                engine=None,
+                covered={"eod": frozenset()},
+                unfinished=frozenset(),
+            )
+
+    asyncio.run(_run())
+    assert pipeline.stop is True
+    assert pipeline.planner_done is True
+
+
+def test_stop_does_not_claim_a_published_session() -> None:
+    """A planner stop leaves the pending row unclaimed."""
+    store = MemoryProgressStore()
+    job = _plan(_NEAR)
+    store.sync([job])
+    pipeline = _Ahead(plan_ahead=2)
+    pipeline.stop = True
+    pipeline.active = 1
+    pipeline.remaining[job.trade_date] = 1
+
+    async def _process(batch: Sequence[PlanJob]) -> list[JobOutcome]:
+        """Fail the test if a job is claimed after stop.
+
+        Args:
+            batch: Claimed jobs.
+
+        Returns:
+            Nothing. The claim loop must not call this.
+        """
+        raise AssertionError(batch)
+
+    outcomes = asyncio.run(
+        _claim_loop(
+            database_url=None,
+            queue=store,
+            start=_DAY,
+            end=_DAY,
+            datasets=["quotes"],
+            limit=1,
+            process=_process,
+            order=ORDER_NEWEST,
+            pipeline=pipeline,
+        )
+    )
+    assert outcomes == []
+    assert store.census(start=_DAY, end=_DAY, datasets=["quotes"]).pending == 1
+
+
+async def _pool_sleep() -> str:
+    """Sleep long enough that the parent can kill or time out the worker.
+
+    Returns:
+        ``done`` if the sleep finishes.
+    """
+    await asyncio.sleep(30)
+    return "done"
+
+
+async def _pool_ok() -> str:
+    """Return as soon as a worker runs this task.
+
+    Returns:
+        ``ok``.
+    """
+    return "ok"
+
+
+async def _pool_hold_slot() -> str:
+    """Hold one request slot until the parent kills the process.
+
+    Returns:
+        ``held`` if the slot is released by this process.
+    """
+    async with account_request_slot(1):
+        await asyncio.sleep(30)
+    return "held"
+
+
+def test_a_killed_worker_fails_fast_and_releases_its_slot() -> None:
+    """Killing a worker fails its task and returns the HTTP slot it held."""
+
+    async def _run() -> None:
+        """Start one worker, kill it while it holds the slot, then run another task.
+
+        Returns:
+            None.
+        """
+        slots = request_slots(1, ceiling=1)
+        async with ThetaPool(
+            processes=1,
+            queuecount=1,
+            childconcurrency=1,
+            initializer=install_worker_limits,
+            initargs=(slots, rate_limit_cooldown()),
+        ) as pool:
+            task = asyncio.create_task(pool.apply(_pool_hold_slot))
+            for _ in range(50):
+                if slots.inflight >= 1:
+                    break
+                await asyncio.sleep(0.05)
+            assert slots.inflight == 1
+            next(iter(pool.processes)).kill()
+            with pytest.raises(ProxyException):
+                await asyncio.wait_for(task, timeout=5)
+            assert slots.inflight == 0
+            assert await asyncio.wait_for(pool.apply(_pool_ok), timeout=5) == "ok"
+
+    asyncio.run(_run())
+
+
+def test_a_timed_out_worker_is_replaced_and_the_next_task_runs() -> None:
+    """Cancelling a slow task reaps that worker and the next task still runs."""
+
+    async def _run() -> None:
+        """Time out one task, then complete a second one.
+
+        Returns:
+            None.
+        """
+        slots = request_slots(1, ceiling=1)
+        async with ThetaPool(
+            processes=1,
+            queuecount=1,
+            childconcurrency=1,
+            initializer=install_worker_limits,
+            initargs=(slots, rate_limit_cooldown()),
+        ) as pool:
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(pool.apply(_pool_sleep), timeout=0.4)
+            assert await asyncio.wait_for(pool.apply(_pool_ok), timeout=5) == "ok"
+            assert pool._owners == {}
+
+    asyncio.run(_run())
+
+
+def test_shutdown_does_not_spawn_a_replacement_worker() -> None:
+    """A cancelled task during shutdown reaps its worker and starts no new one."""
+
+    async def _run() -> None:
+        """Cancel the only task after shutdown has been requested.
+
+        Returns:
+            None.
+        """
+        slots = request_slots(1, ceiling=1)
+        async with ThetaPool(
+            processes=1,
+            queuecount=1,
+            childconcurrency=1,
+            initializer=install_worker_limits,
+            initargs=(slots, rate_limit_cooldown()),
+        ) as pool:
+            task = asyncio.create_task(pool.apply(_pool_sleep))
+            await asyncio.sleep(0.2)
+            before = {process.pid for process in pool.processes}
+            pool.note_shutdown()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            after = {process.pid for process in pool.processes}
+            assert not (after - before)
+
+    asyncio.run(_run())

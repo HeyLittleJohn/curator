@@ -20,6 +20,7 @@ import fcntl
 import logging
 import os
 import stat
+import threading
 import time
 from collections.abc import AsyncGenerator, Generator, Sequence
 from contextlib import asynccontextmanager, contextmanager
@@ -290,9 +291,11 @@ def aimd_on_window(
     The first clean window only records a baseline. A later clean window at
     the proven cap starts a one-slot probe. That extra slot is kept only when
     the following window completes more requests per second without the median
-    latency rising by more than ``latency_ratio``. A flat saturated window is
+    latency rising by more than ``latency_ratio``.         A flat saturated window is
     allowed to start the probe: requiring a gain before the extra slot exists
-    would never leave the account cap.
+    would never leave the account cap. A slow window while the cap is already
+    at or below the account floor replaces the baseline, so a fast metadata
+    window cannot pin the gate there.
 
     Args:
         state: Cap and baseline at the start of the window.
@@ -347,7 +350,13 @@ def aimd_on_window(
                 cooldown_until=now + cooldown_s,
             )
             return AimdDecision(state=updated, reason="latency")
-        updated = replace(state, probing=False, cooldown_until=now + cooldown_s)
+        updated = replace(
+            state,
+            probing=False,
+            baseline_rps=rps,
+            baseline_latency=median_latency,
+            cooldown_until=now + cooldown_s,
+        )
         return AimdDecision(state=updated, reason="latency")
     if now >= state.cooldown_until and state.limit == state.proven and state.limit < state.ceiling:
         updated = replace(state, limit=state.proven + 1, probing=True)
@@ -424,6 +433,7 @@ class AdaptiveGate:
         self._rate_limits: Synchronized[int] = ctx.Value("i", 0)
         self._timeouts: Synchronized[int] = ctx.Value("i", 0)
         self._latencies: SynchronizedArray[float] = ctx.Array("d", window)
+        self._holders: SynchronizedArray[int] = ctx.Array("i", ABSOLUTE_CONCURRENCY_CEILING)
         self._cond: Condition = ctx.Condition()
 
     def acquire(self, block: bool = True, timeout: float | None = None) -> bool:
@@ -441,7 +451,7 @@ class AdaptiveGate:
             if not block:
                 if int(self._inflight.value) >= int(self._limit.value):
                     return False
-                self._inflight.value = int(self._inflight.value) + 1
+                self._grant()
                 return True
             deadline = None if timeout is None else time.monotonic() + timeout
             while int(self._inflight.value) >= int(self._limit.value):
@@ -450,20 +460,72 @@ class AdaptiveGate:
                     return False
                 if not self._cond.wait(remaining):
                     return False
-            self._inflight.value = int(self._inflight.value) + 1
+            self._grant()
             return True
 
     def release(self) -> None:
-        """Return one in-flight slot and wake a waiter.
+        """Return one slot held by this process and wake a waiter.
 
         Returns:
-            None. Releasing more times than acquire has been called does not
-            drive the count negative.
+            None. A release with no recorded holder does not change the count.
         """
         with self._cond:
-            if int(self._inflight.value) > 0:
-                self._inflight.value = int(self._inflight.value) - 1
-            self._cond.notify_all()
+            if self._release_one(os.getpid()):
+                self._cond.notify_all()
+
+    def release_pid(self, pid: int) -> int:
+        """Return every slot still recorded for a dead or reaped process.
+
+        Args:
+            pid: Process that can no longer release its own slots. Zero and
+                negative values release nothing.
+
+        Returns:
+            How many slots were returned.
+        """
+        if pid <= 0:
+            return 0
+        with self._cond:
+            freed = 0
+            while self._release_one(pid):
+                freed += 1
+            if freed:
+                self._cond.notify_all()
+            return freed
+
+    def _grant(self) -> None:
+        """Record one slot for this process. The caller holds ``_cond``.
+
+        Returns:
+            None.
+
+        Raises:
+            RuntimeError: Every holder entry is already in use.
+        """
+        pid = os.getpid()
+        for index in range(len(self._holders)):
+            if int(self._holders[index]) == 0:
+                self._holders[index] = pid
+                self._inflight.value = int(self._inflight.value) + 1
+                return
+        raise RuntimeError("ThetaData request gate ran out of holder slots")
+
+    def _release_one(self, pid: int) -> bool:
+        """Clear one holder entry for ``pid``. The caller holds ``_cond``.
+
+        Args:
+            pid: Process that acquired the slot.
+
+        Returns:
+            True when an entry was cleared.
+        """
+        for index in range(len(self._holders)):
+            if int(self._holders[index]) == pid:
+                self._holders[index] = 0
+                if int(self._inflight.value) > 0:
+                    self._inflight.value = int(self._inflight.value) - 1
+                return True
+        return False
 
     def get_value(self) -> int:
         """Return how many new requests can start without waiting.
@@ -693,14 +755,40 @@ def reset_machine_lock() -> None:
     _lock_depth = 0
 
 
+def _acquire_until_cancelled(slots: AdaptiveGate, cancelled: threading.Event) -> bool:
+    """Take one slot, or stop when ``cancelled`` is set.
+
+    The wait is sliced so a cancellation that arrives while this thread is
+    inside ``acquire`` is noticed within a few dozen milliseconds. A slot
+    taken after the flag is set is released before this returns.
+
+    Args:
+        slots: Shared request gate.
+        cancelled: Set by the caller when the awaiting task is cancelled.
+
+    Returns:
+        True when this thread still holds one slot.
+    """
+    while not cancelled.is_set():
+        if not slots.acquire(block=True, timeout=0.05):
+            continue
+        if cancelled.is_set():
+            slots.release()
+            return False
+        return True
+    return False
+
+
 @asynccontextmanager
 async def account_request_slot(limit: int | None = None) -> AsyncGenerator[None, None]:
     """Hold one account-wide ThetaData HTTP slot until the response is consumed.
 
-    Acquire runs in a thread so a full gate does not block the event loop.
-    The slot stays held across ``yield``. Callers release it before parsing
-    and before the database write. Time spent waiting for the slot is recorded
-    on the current stage meter as ``http_wait_s``.
+    Acquire runs on a thread so a full gate does not block the event loop.
+    Cancelling the wait sets a flag the thread checks between short acquires,
+    and a slot taken after that flag is released before this returns. The slot
+    stays held across ``yield``. Callers release it before parsing and before
+    the database write. Time spent waiting for the slot is recorded on the
+    current stage meter as ``http_wait_s``.
 
     Args:
         limit: Cap used if this process has not created the gate yet.
@@ -709,13 +797,47 @@ async def account_request_slot(limit: int | None = None) -> AsyncGenerator[None,
         None while the slot is held.
     """
     slots = request_slots(limit)
+    cancelled = threading.Event()
+    done = threading.Event()
+    held = {"ok": False}
+    loop = asyncio.get_running_loop()
+    ready = asyncio.Event()
+
+    def _runner() -> None:
+        """Take one slot unless the caller has been cancelled.
+
+        Returns:
+            None. ``held`` records whether this thread still owns the slot.
+        """
+        try:
+            held["ok"] = _acquire_until_cancelled(slots, cancelled)
+        finally:
+            done.set()
+            loop.call_soon_threadsafe(ready.set)
+
+    thread = threading.Thread(target=_runner, name="theta-slot", daemon=True)
     started = time.perf_counter()
-    await asyncio.to_thread(slots.acquire)
+    thread.start()
+    try:
+        await ready.wait()
+    except asyncio.CancelledError:
+        cancelled.set()
+        await asyncio.to_thread(done.wait)
+        if held["ok"]:
+            slots.release()
+            held["ok"] = False
+        raise
     add_stage("http_wait_s", time.perf_counter() - started)
+    if not held["ok"]:
+        raise asyncio.CancelledError
     try:
         yield
     finally:
-        slots.release()
+        cancelled.set()
+        await asyncio.to_thread(done.wait)
+        if held["ok"]:
+            slots.release()
+            held["ok"] = False
 
 
 def _unsafe_lock_path() -> ThetaDataMachineLockError:

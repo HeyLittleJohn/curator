@@ -219,8 +219,9 @@ def _expected_claim_keys(order: str) -> list[tuple[date, date, str]]:
         order: ``newest`` or ``oldest``.
 
     Returns:
-        Twelve keys. Quotes at 60 seconds come before quotes at 900 seconds.
-        Daily rows sort after both, and their expiration direction follows ``order``.
+        Nine keys. EOD is one bulk job per session, keyed by the latest
+        expiration. Quotes at 60 seconds come before quotes at 900 seconds,
+        and the daily row sorts after both.
     """
     near = date(2022, 5, 20)
     far = date(2022, 6, 17)
@@ -231,12 +232,7 @@ def _expected_claim_keys(order: str) -> list[tuple[date, date, str]]:
     for day in days:
         keys.append((day, near, "quotes"))
         keys.append((day, far, "quotes"))
-        if order == ORDER_OLDEST:
-            keys.append((day, near, "eod"))
-            keys.append((day, far, "eod"))
-        else:
-            keys.append((day, far, "eod"))
-            keys.append((day, near, "eod"))
+        keys.append((day, far, "eod"))
     return keys
 
 
@@ -250,6 +246,7 @@ def test_claim_is_newest_first_and_heavy_bars_follow_short_ones() -> None:
     rest = store.claim(20)
     claimed = first + rest
     keys = _keys(claimed)
+    assert len(keys) == 9
     assert keys == _expected_claim_keys(ORDER_NEWEST)
     assert keys[-1][0] == date(2022, 5, 16)
     for job in claimed:

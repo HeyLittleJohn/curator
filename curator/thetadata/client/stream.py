@@ -14,28 +14,46 @@ from collections.abc import AsyncIterator, Mapping
 async def iter_text_lines(chunks: AsyncIterator[bytes]) -> AsyncIterator[str]:
     """Yield UTF-8 lines from a chunked byte stream.
 
+    Each chunk is split once. Only the trailing fragment, the bytes after the
+    last newline, is carried to the next chunk. That stays linear in the body
+    size. Deleting a prefix of the whole buffer on every line is not.
+
     Args:
         chunks: Successive body chunks. A line may be split across chunks.
 
     Yields:
         One decoded line, without the trailing newline. Blank lines are skipped.
     """
-    pending = bytearray()
+    pending = b""
     async for chunk in chunks:
-        pending.extend(chunk)
-        while True:
-            newline = pending.find(b"\n")
-            if newline < 0:
-                break
-            raw = bytes(pending[:newline])
-            del pending[: newline + 1]
+        if pending:
+            chunk = pending + chunk
+            pending = b""
+        parts = chunk.split(b"\n")
+        pending = parts.pop()
+        for raw in parts:
             line = _decode_line(raw)
             if line:
                 yield line
     if pending:
-        line = _decode_line(bytes(pending))
+        line = _decode_line(pending)
         if line:
             yield line
+
+
+def split_csv_cells(line: str) -> list[str]:
+    """Split one CSV line into cells.
+
+    Args:
+        line: One decoded CSV line. Quotes are honored only when the line
+            contains a double quote. History cells do not.
+
+    Returns:
+        Cell strings. They are not stripped.
+    """
+    if '"' not in line:
+        return line.split(",")
+    return next(csv.reader((line,)))
 
 
 def _decode_line(raw: bytes) -> str:
@@ -67,7 +85,7 @@ async def iter_csv_records(lines: AsyncIterator[str]) -> AsyncIterator[dict[str,
     """
     header: list[str] | None = None
     async for line in lines:
-        cells = next(csv.reader([line]))
+        cells = split_csv_cells(line)
         if header is None:
             header = [name.strip() for name in cells]
             continue

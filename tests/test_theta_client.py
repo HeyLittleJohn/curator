@@ -7,7 +7,7 @@ on 127.0.0.1 only.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -531,25 +531,25 @@ def test_body_is_buffered_before_the_first_row_is_parsed(monkeypatch: pytest.Mon
         from curator.thetadata.limits import account_request_slot, request_slots
 
         request_slots(1, ceiling=1)
-        real = http_mod.iter_response_records
+        real = http_mod.iter_parsed_history
 
-        async def _paused(lines: AsyncIterator[str], response_format: str) -> AsyncIterator[Mapping[str, object]]:
-            """Yield parsed rows, and take the HTTP slot around the first one.
+        async def _paused(lines: AsyncIterator[str], model: type[object]) -> AsyncIterator[object]:
+            """Yield parsed history rows, and take the HTTP slot around the first one.
 
             Args:
                 lines: CSV lines from the spooled body.
-                response_format: ``csv`` or ``ndjson``.
+                model: History model selecting the builder.
 
             Yields:
-                One parsed row.
+                One slot row.
             """
-            async for record in real(lines, response_format):
+            async for record in real(lines, model):
                 async with account_request_slot(1):
                     slot_free["yes"] = True
                 yield record
 
         runner, base_url = await _serve(slow)
-        monkeypatch.setattr(http_mod, "iter_response_records", _paused)
+        monkeypatch.setattr(http_mod, "iter_parsed_history", _paused)
         try:
             async with ThetaDataClient(_settings(base_url, api_timeout=5, api_rate_limit=1)) as client:
                 first_at: float | None = None

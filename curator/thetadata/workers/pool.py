@@ -46,9 +46,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# aiomultiprocess sleeps 5ms between queue checks and 50ms while a task runs.
-# A shorter poll picks up the next job without a busy loop.
-POLL_S = 0.0005
+# Dead workers are noticed on this cadence. Queue data wakes the loop immediately.
+ALIVE_POLL_S = 0.5
 
 _PRO_ONLY_DATA_TYPES = frozenset({"trade_greeks", "greeks_all", "second_order", "third_order"})
 
@@ -174,13 +173,46 @@ class IdleFirst(Scheduler):
         self._inflight[qid] = max(0, self._inflight.get(qid, 0) - 1)
 
 
+def _queue_reader_fd(handle: Any) -> int | None:
+    """Return the read-pipe descriptor for a multiprocessing queue.
+
+    Args:
+        handle: Queue created by the pool. A queue without a pipe returns none.
+
+    Returns:
+        A file descriptor the event loop can watch, or ``None``.
+    """
+    reader = getattr(handle, "_reader", None)
+    fileno = getattr(reader, "fileno", None)
+    if not callable(fileno):
+        return None
+    try:
+        return int(fileno())
+    except OSError, ValueError:
+        return None
+
+
+def _queue_ready(handle: Any) -> bool:
+    """Return whether a queue has an item without taking it.
+
+    Args:
+        handle: Queue to inspect.
+
+    Returns:
+        True when a non-blocking read would succeed.
+    """
+    poll = getattr(handle, "_poll", None)
+    if not callable(poll):
+        return False
+    return bool(poll(0))
+
+
 class ThetaPoolWorker(PoolWorker):
-    """Pool worker that polls its queue faster than the library default.
+    """Pool worker woken by its queue pipe instead of a timed sleep.
 
     The library sleeps 5ms when idle and waits up to 50ms while a task is
-    running. With one task per process the 50ms wait does not delay the next
-    task, but the idle sleep does. This worker uses a 0.5ms idle sleep and
-    waits without a timeout when it is already at its concurrency limit.
+    running. This worker waits on the queue's read pipe, and on the running
+    task when one is in flight.
     """
 
     async def run(self) -> None:
@@ -195,46 +227,120 @@ class ThetaPoolWorker(PoolWorker):
         if self.init_client_session:
             await super().run()
             return
+        wake = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        fd = _queue_reader_fd(self.tx)
+        if fd is not None:
+            loop.add_reader(fd, wake.set)
+        try:
+            await self._run_tasks(wake)
+        finally:
+            if fd is not None:
+                loop.remove_reader(fd)
+
+    async def _run_tasks(self, wake: asyncio.Event) -> None:
+        """Run queued coroutines until the parent sends stop.
+
+        Args:
+            wake: Set when the transmit queue's pipe is readable.
+
+        Returns:
+            None.
+        """
         pending: dict[asyncio.Future[Any], TaskID] = {}
         completed = 0
         running = True
         while running or pending:
             if self.ttl and completed >= self.ttl:
                 running = False
-            while running and len(pending) < self.concurrency:
-                try:
-                    task = self.tx.get_nowait()
-                except queue.Empty:
-                    break
-                if task is None:
-                    running = False
-                    break
-                tid, func, args, kwargs = task
-                future = asyncio.ensure_future(func(*args, **kwargs))
-                pending[future] = tid
+            running = self._accept(pending, running)
             if not pending:
-                await asyncio.sleep(POLL_S)
+                if not running:
+                    break
+                wake.clear()
+                if _queue_ready(self.tx):
+                    continue
+                await wake.wait()
                 continue
-            if len(pending) >= self.concurrency:
-                done, _waiting = await asyncio.wait(pending.keys(), return_when=asyncio.FIRST_COMPLETED)
-            else:
-                done, _waiting = await asyncio.wait(
-                    pending.keys(),
-                    timeout=POLL_S,
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-            for future in done:
-                tid = pending.pop(future)
-                result: Any = None
-                tb: TracebackStr | None = None
-                try:
-                    result = future.result()
-                except BaseException as exc:
-                    if self.exception_handler is not None:
-                        self.exception_handler(exc)
-                    tb = traceback.format_exc()
-                self.rx.put_nowait((tid, result, tb))
-                completed += 1
+            done = await self._wait_progress(pending, wake, running)
+            completed += self._publish(pending, done)
+
+    def _accept(self, pending: dict[asyncio.Future[Any], TaskID], running: bool) -> bool:
+        """Start every task that is already on the transmit queue.
+
+        Args:
+            pending: Tasks this process is running, keyed by their future.
+            running: False after the parent has asked the process to exit.
+
+        Returns:
+            False once a stop sentinel has been read. Otherwise ``running``.
+        """
+        while running and len(pending) < self.concurrency:
+            try:
+                task = self.tx.get_nowait()
+            except queue.Empty:
+                break
+            if task is None:
+                return False
+            tid, func, args, kwargs = task
+            future = asyncio.ensure_future(func(*args, **kwargs))
+            pending[future] = tid
+        return running
+
+    async def _wait_progress(
+        self,
+        pending: dict[asyncio.Future[Any], TaskID],
+        wake: asyncio.Event,
+        running: bool,
+    ) -> set[asyncio.Future[Any]]:
+        """Wait until a task finishes or, when there is room, the queue wakes.
+
+        Args:
+            pending: Tasks this process is running.
+            wake: Set when the transmit queue may have another task.
+            running: False when no further tasks should be accepted.
+
+        Returns:
+            Futures that finished. Empty when the wake was the queue.
+        """
+        if not running or len(pending) >= self.concurrency:
+            done, _waiting = await asyncio.wait(pending.keys(), return_when=asyncio.FIRST_COMPLETED)
+            return set(done)
+        waiter = asyncio.create_task(wake.wait())
+        work = asyncio.create_task(asyncio.wait(pending.keys(), return_when=asyncio.FIRST_COMPLETED))
+        finished, rest = await asyncio.wait({waiter, work}, return_when=asyncio.FIRST_COMPLETED)
+        for task in rest:
+            task.cancel()
+        await asyncio.gather(*rest, return_exceptions=True)
+        if work not in finished:
+            return set()
+        done, _waiting = work.result()
+        return set(done)
+
+    def _publish(self, pending: dict[asyncio.Future[Any], TaskID], done: set[asyncio.Future[Any]]) -> int:
+        """Send finished task results to the parent.
+
+        Args:
+            pending: Tasks this process is running. Finished ones are removed.
+            done: Futures that have a result.
+
+        Returns:
+            How many results were published.
+        """
+        count = 0
+        for future in done:
+            tid = pending.pop(future)
+            result: Any = None
+            tb: TracebackStr | None = None
+            try:
+                result = future.result()
+            except BaseException as exc:
+                if self.exception_handler is not None:
+                    self.exception_handler(exc)
+                tb = traceback.format_exc()
+            self.rx.put_nowait((tid, result, tb))
+            count += 1
+        return count
 
 
 class ThetaPool(Pool):
@@ -250,10 +356,32 @@ class ThetaPool(Pool):
 
         Args:
             args: Positional arguments for ``aiomultiprocess.Pool``.
-            kwargs: Keyword arguments for ``aiomultiprocess.Pool``.
+            kwargs: Keyword arguments for ``aiomultiprocess.Pool``. The
+                initializer's first argument is the shared request gate when
+                it is an ``AdaptiveGate``.
         """
+        initargs = kwargs.get("initargs") or ()
+        self._gate = initargs[0] if initargs and isinstance(initargs[0], AdaptiveGate) else None
         self._owners: dict[TaskID, Any] = {}
+        self._waiters: dict[TaskID, asyncio.Future[None]] = {}
+        self._closing = False
         super().__init__(*args, **kwargs)
+
+    async def __aenter__(self) -> ThetaPool:
+        """Enter the pool context as this subclass.
+
+        Returns:
+            This pool, so callers can use ``note_shutdown``.
+        """
+        return self
+
+    def note_shutdown(self) -> None:
+        """Stop replacing workers that are abandoned during shutdown.
+
+        Returns:
+            None. In-flight tasks are cancelled by the caller.
+        """
+        self._closing = True
 
     def create_worker(self, qid: QueueID) -> Any:
         """Start one worker on ``qid``.
@@ -283,23 +411,40 @@ class ThetaPool(Pool):
     async def loop(self) -> None:
         """Replace dead workers and collect results.
 
+        Result queues wake this loop through their read pipes. Process
+        liveness is checked on ``ALIVE_POLL_S``.
+
         Returns:
             None. The loop ends when the pool is closed and every process is gone.
         """
-        while self.processes or self.running:
-            for process in list(self.processes):
-                if not process.is_alive():
-                    dead_qid = self.processes.pop(process)
-                    if self.running:
-                        self.processes[self.create_worker(dead_qid)] = dead_qid
-            for _qid, (_tx, rx) in self.queues.items():
-                while True:
-                    try:
-                        task_id, value, tb = rx.get_nowait()
-                    except queue.Empty:
-                        break
-                    self.finish_work(task_id, value, tb)
-            await asyncio.sleep(POLL_S)
+        wake = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        fds: list[int] = []
+        for _qid, (_tx, rx) in self.queues.items():
+            fd = _queue_reader_fd(rx)
+            if fd is None:
+                continue
+            loop.add_reader(fd, wake.set)
+            fds.append(fd)
+        try:
+            while self.processes or self.running:
+                self._drain_results()
+                self._reap_dead()
+                if not (self.processes or self.running):
+                    break
+                wake.clear()
+                self._drain_results()
+                if wake.is_set():
+                    continue
+                sleep = asyncio.create_task(asyncio.sleep(ALIVE_POLL_S))
+                poked = asyncio.create_task(wake.wait())
+                _done, pending = await asyncio.wait({sleep, poked}, return_when=asyncio.FIRST_COMPLETED)
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+        finally:
+            for fd in fds:
+                loop.remove_reader(fd)
 
     async def results(self, tids: Sequence[TaskID]) -> Sequence[Any]:
         """Wait until each task has a result.
@@ -311,23 +456,46 @@ class ThetaPool(Pool):
             One result per id.
 
         Raises:
-            ProxyException: The worker raised. The traceback is the worker's.
+            ProxyException: The worker raised, or its process exited first.
         """
         from aiomultiprocess.types import ProxyException
 
-        pending = set(tids)
+        loop = asyncio.get_running_loop()
+        waiters: list[asyncio.Future[None]] = []
+        for tid in tids:
+            if tid in self._results:
+                continue
+            fut = loop.create_future()
+            self._waiters[tid] = fut
+            waiters.append(fut)
+        if waiters:
+            await asyncio.wait(waiters)
         ready: dict[TaskID, Any] = {}
-        while pending:
-            for tid in pending.copy():
-                if tid in self._results:
-                    result, tb = self._results.pop(tid)
-                    if tb is not None:
-                        raise ProxyException(tb)
-                    ready[tid] = result
-                    pending.remove(tid)
-            if pending:
-                await asyncio.sleep(POLL_S)
+        for tid in tids:
+            if tid not in self._results:
+                raise ProxyException("worker produced no result")
+            result, tb = self._results.pop(tid)
+            if tb is not None:
+                raise ProxyException(tb)
+            ready[tid] = result
         return [ready[tid] for tid in tids]
+
+    def finish_work(self, task_id: TaskID, value: Any, tb: TracebackStr | None) -> None:
+        """Mark one task finished and wake whoever is waiting on it.
+
+        Args:
+            task_id: Task the pool has collected a result for.
+            value: Worker return value. Ignored when ``tb`` is set.
+            tb: Worker traceback, or ``None`` on success.
+
+        Returns:
+            None.
+        """
+        self._owners.pop(task_id, None)
+        waiter = self._waiters.pop(task_id, None)
+        super().finish_work(task_id, value, tb)
+        if waiter is not None and not waiter.done():
+            waiter.set_result(None)
 
     def queue_work(
         self,
@@ -385,23 +553,27 @@ class ThetaPool(Pool):
         return finished[0]
 
     def abandon(self, task_id: TaskID) -> None:
-        """Stop the worker that still owns ``task_id`` and replace it.
+        """Stop the worker that still owns ``task_id``.
+
+        A replacement is started only while the pool is open. Shutdown sets
+        ``note_shutdown`` first so a cancelled wait does not spawn a worker.
 
         Args:
             task_id: Task whose wait was cancelled.
 
         Returns:
             None. A process the pool has already replaced is not killed again.
+            The process is reaped and any slot it still holds is released.
         """
-        process = self._owners.pop(task_id, None)
-        self.scheduler.complete_task(task_id)
-        if process is None or process not in self.processes:
-            return
-        qid = self.processes.pop(process)
-        self._drop_queued(qid, task_id)
-        process.terminate()
-        self.processes[self.create_worker(qid)] = qid
-        self.scheduler.register_process(qid)
+        process = self._owners.get(task_id)
+        if process is not None and process in self.processes:
+            qid = self.processes.pop(process)
+            self._drop_queued(qid, task_id)
+            self._stop_process(process)
+            if self.running and not self._closing:
+                self.processes[self.create_worker(qid)] = qid
+                self.scheduler.register_process(qid)
+        self.finish_work(task_id, None, "worker abandoned")
 
     def _process_for(self, qid: QueueID) -> Any:
         """Return the process currently reading ``qid``.
@@ -416,6 +588,77 @@ class ThetaPool(Pool):
             if queued == qid:
                 return process
         return None
+
+    def _drain_results(self) -> None:
+        """Move every queued worker result into ``finish_work``.
+
+        Returns:
+            None.
+        """
+        for _qid, (_tx, rx) in self.queues.items():
+            while True:
+                try:
+                    task_id, value, tb = rx.get_nowait()
+                except queue.Empty:
+                    break
+                self.finish_work(task_id, value, tb)
+
+    def _reap_dead(self) -> None:
+        """Join processes that have exited and fail the tasks they still own.
+
+        Returns:
+            None. A live pool replaces the process. Shutdown does not.
+        """
+        for process in list(self.processes):
+            if process.is_alive():
+                continue
+            qid = self.processes.pop(process)
+            self._stop_process(process)
+            self._fail_owned(process)
+            if self.running and not self._closing:
+                self.processes[self.create_worker(qid)] = qid
+                self.scheduler.register_process(qid)
+
+    def _fail_owned(self, process: Any) -> None:
+        """Fail tasks whose worker process has exited.
+
+        Args:
+            process: Process that is no longer alive.
+
+        Returns:
+            None.
+        """
+        owned = [task_id for task_id, owner in self._owners.items() if owner is process]
+        for task_id in owned:
+            self.finish_work(task_id, None, "worker process exited before finishing the job")
+
+    def _stop_process(self, process: Any) -> None:
+        """Reap one worker and release request slots it still holds.
+
+        ``aiomultiprocess.Process.join`` is a coroutine, so this waits on the
+        underlying OS process instead.
+
+        Args:
+            process: Worker to terminate if it is still alive, then join.
+
+        Returns:
+            None.
+        """
+        worker = getattr(process, "aio_process", process)
+        if process.is_alive():
+            process.terminate()
+        join = getattr(worker, "join", None)
+        if callable(join):
+            join(timeout=5)
+        if process.is_alive():
+            kill = getattr(process, "kill", None)
+            if callable(kill):
+                kill()
+            if callable(join):
+                join(timeout=5)
+        pid = getattr(process, "pid", None)
+        if self._gate is not None and isinstance(pid, int):
+            self._gate.release_pid(pid)
 
     def _drop_queued(self, qid: QueueID, task_id: TaskID) -> None:
         """Remove one not-yet-started task from a worker queue.

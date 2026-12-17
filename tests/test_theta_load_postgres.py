@@ -297,8 +297,8 @@ def test_load_day_upserts_reports_and_reruns_clean(tmp_path: Path) -> None:
         assert figures["projected_bytes_total"] == projected_total
         assert figures["requests"] == len(hits)
         assert figures["requests"] > 0
-        assert figures["jobs_done"] == 10
-        assert figures["jobs_empty"] == 5
+        assert figures["jobs_done"] == 8
+        assert figures["jobs_empty"] == 3
         assert figures["jobs_failed"] == 0
         assert any(f"expiration={NEAR:%Y%m%d}" in hit and "interval=1m" in hit for hit in hits)
         assert any(f"expiration={FAR:%Y%m%d}" in hit and "interval=15m" in hit for hit in hits)
@@ -331,8 +331,8 @@ def test_load_day_upserts_reports_and_reruns_clean(tmp_path: Path) -> None:
         assert _scalar(engine, "SELECT count(*) FROM theta.greeks_first_order WHERE underlying_price = 1") == (
             _QUOTES_PER_TIER * 2
         )
-        assert _scalar(engine, "SELECT count(*) FROM theta.progress WHERE status = 'done'") == 10
-        assert _scalar(engine, "SELECT count(*) FROM theta.progress WHERE status = 'empty'") == 5
+        assert _scalar(engine, "SELECT count(*) FROM theta.progress WHERE status = 'done'") == 8
+        assert _scalar(engine, "SELECT count(*) FROM theta.progress WHERE status = 'empty'") == 3
         before = len(hits)
         again_code, again = _load_day(server.base_url, database_url, tmp_path / "theta.lock")
         _assert_quiet(again)

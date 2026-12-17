@@ -26,10 +26,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 
 from sqlalchemy.engine import Engine
@@ -441,15 +443,23 @@ def _with_strikes(job: PlanJob, client: ThetaDataClient, strike_range: int | Non
         strike_range: Window width. ``None`` leaves the job unchanged.
 
     Returns:
-        The same job, or a copy carrying ``listed_strikes``. Daily jobs and
-        an unlimited strike range are unchanged.
+        The same job, or a copy carrying ``listed_strikes`` and, for a bulk
+        job, ``listed_chains`` for every covered expiration already cached.
+        Daily jobs and an unlimited strike range are unchanged.
     """
     if strike_range is None or job.dataset not in DATASETS_INTRADAY or job.listed_strikes is not None:
         return job
-    cached = client.cached_strikes(job.symbol, job.expiration)
-    if cached is None:
+    expirations = job.covered if job.covered else (job.expiration,)
+    chains: list[tuple[date, tuple[Decimal, ...]]] = []
+    for expiration in expirations:
+        cached = client.cached_strikes(job.symbol, expiration)
+        if cached is None:
+            continue
+        chains.append((expiration, cached))
+    if not chains:
         return job
-    return replace(job, listed_strikes=cached)
+    lead = next((strikes for expiration, strikes in chains if expiration == job.expiration), None)
+    return replace(job, listed_strikes=lead, listed_chains=tuple(chains))
 
 
 async def _prepare_session(
@@ -532,6 +542,7 @@ def _take_jobs(
     end: date,
     datasets: Sequence[str],
     order: str,
+    pipeline: _Ahead | None = None,
 ) -> list[PlanJob]:
     """Claim up to ``count`` jobs and commit that they are running.
 
@@ -544,12 +555,16 @@ def _take_jobs(
         end: Last session date, inclusive.
         datasets: Datasets to claim.
         order: ``newest`` or ``oldest``.
+        pipeline: Rolling plan buffer. When set, the claim holds its lock so
+            a session cannot be published between the read and the commit.
 
     Returns:
         The claimed jobs. Empty when nothing pending is left in the window.
     """
-    with _open_queue(database_url, queue, engine) as store:
-        return store.claim(count, start=start, end=end, datasets=datasets, order=order)
+    held = pipeline.lock if pipeline is not None else nullcontext()
+    with held:
+        with _open_queue(database_url, queue, engine) as store:
+            return store.claim(count, start=start, end=end, datasets=datasets, order=order)
 
 
 def _record_outcome(
@@ -583,6 +598,9 @@ class _Ahead:
         stop: True when the claim loop wants the planner to exit.
         active: Sessions whose jobs have not all reached a terminal status.
         remaining: Jobs still expected to finish in each active session.
+        generation: Increments when a session is published. A claim that
+            started before that publish is retried.
+        lock: Held across publishing a session and claiming its jobs.
         claim_wake: Set when a session is ready to claim or the planner exits.
         plan_wake: Set when a session finishes and another may be planned.
     """
@@ -592,6 +610,8 @@ class _Ahead:
     stop: bool = False
     active: int = 0
     remaining: dict[date, int] = field(default_factory=dict)
+    generation: int = 0
+    lock: threading.Lock = field(default_factory=threading.Lock)
     claim_wake: asyncio.Event = field(default_factory=asyncio.Event)
     plan_wake: asyncio.Event = field(default_factory=asyncio.Event)
 
@@ -748,6 +768,7 @@ async def _claim_loop(
     engine: Engine | None = None,
     job_timeout: float = DEFAULT_JOB_TIMEOUT,
     pipeline: _Ahead | None = None,
+    on_stop: Callable[[], None] | None = None,
 ) -> list[JobOutcome]:
     """Claim pending jobs and mark each outcome as soon as it finishes.
 
@@ -773,6 +794,8 @@ async def _claim_loop(
             engine per claim and mark, which tests do when they pass a queue.
         job_timeout: Seconds before a claimed job is treated as stuck.
         pipeline: Rolling plan buffer. ``None`` claims whatever is already queued.
+        on_stop: Called once before in-flight tasks are cancelled, so a pool
+            can refuse replacement workers during shutdown.
 
     Returns:
         Outcomes in the order they were marked, including a pending requeue.
@@ -789,9 +812,13 @@ async def _claim_loop(
     opened: ThetaDataCircuitOpenError | None = None
     try:
         while True:
-            if opened is None:
+            if _claim_stopped(pipeline, opened) and not inflight:
+                break
+            if not _claim_stopped(pipeline, opened):
                 free = limit - len(inflight)
-                if free > 0:
+                ready = pipeline is None or _pipeline_active(pipeline) > 0 or pipeline.planner_done
+                if free > 0 and ready:
+                    seen = _pipeline_generation(pipeline)
                     jobs = await asyncio.to_thread(
                         _take_jobs,
                         database_url,
@@ -802,24 +829,26 @@ async def _claim_loop(
                         end,
                         datasets,
                         order,
+                        pipeline,
                     )
                     if jobs:
                         _start_claimed(inflight, jobs, process, attempts, job_timeout)
                     elif not inflight:
-                        if pipeline is not None and pipeline.active > 0:
-                            logger.warning(
-                                "ThetaData claim found no pending jobs while %s sessions were still open",
-                                pipeline.active,
-                            )
-                            pipeline.active = 0
-                            pipeline.remaining.clear()
-                            pipeline.plan_wake.set()
+                        if pipeline is not None and _pipeline_generation(pipeline) != seen:
+                            continue
+                        if pipeline is not None and _release_unclaimable(pipeline, seen):
+                            continue
                         if not await _claim_ready(pipeline):
+                            if pipeline is not None and _pipeline_generation(pipeline) != seen:
+                                continue
                             break
+                        continue
             if not inflight:
-                if opened is not None:
-                    break
-                continue
+                if pipeline is not None and not pipeline.planner_done and not pipeline.stop:
+                    if not await _claim_ready(pipeline):
+                        break
+                    continue
+                break
             done, _pending = await asyncio.wait(tuple(inflight), return_when=asyncio.FIRST_COMPLETED)
             for task in done:
                 inflight.pop(task)
@@ -837,11 +866,85 @@ async def _claim_loop(
                     pipeline.stop = True
                     pipeline.plan_wake.set()
     finally:
+        if on_stop is not None:
+            on_stop()
         await _stop_claimed(inflight)
         await asyncio.to_thread(_mark_finished, inflight, database_url, queue, engine)
     if opened is not None:
         raise opened
     return outcomes
+
+
+def _release_unclaimable(pipeline: _Ahead, seen: int) -> bool:
+    """Drop a session count that no longer matches pending rows.
+
+    A publish that lands after ``seen`` was captured is left in place. The
+    caller claims again. A count that is still ahead of an empty claim is
+    cleared so the planner can move on.
+
+    Args:
+        pipeline: Rolling plan buffer.
+        seen: Generation captured before the empty claim.
+
+    Returns:
+        True when the generation changed and the caller should claim again.
+    """
+    with pipeline.lock:
+        if pipeline.generation != seen:
+            return True
+        if pipeline.active <= 0:
+            return False
+        logger.warning(
+            "ThetaData claim found no pending jobs while %s sessions were still open",
+            pipeline.active,
+        )
+        pipeline.active = 0
+        pipeline.remaining.clear()
+    pipeline.plan_wake.set()
+    return False
+
+
+def _claim_stopped(pipeline: _Ahead | None, opened: ThetaDataCircuitOpenError | None) -> bool:
+    """Return whether the claim loop should take no further jobs.
+
+    Args:
+        pipeline: Rolling plan buffer. ``None`` is not stopped by the planner.
+        opened: Circuit error that already stopped claiming, or ``None``.
+
+    Returns:
+        True when a planner failure or an open circuit has stopped claiming.
+    """
+    if opened is not None:
+        return True
+    return pipeline is not None and pipeline.stop
+
+
+def _pipeline_generation(pipeline: _Ahead | None) -> int:
+    """Return the published-session counter.
+
+    Args:
+        pipeline: Rolling plan buffer. ``None`` has generation zero.
+
+    Returns:
+        The counter. It changes when a session is published.
+    """
+    if pipeline is None:
+        return 0
+    with pipeline.lock:
+        return pipeline.generation
+
+
+def _pipeline_active(pipeline: _Ahead) -> int:
+    """Return how many sessions still have unfinished jobs.
+
+    Args:
+        pipeline: Rolling plan buffer.
+
+    Returns:
+        The active-session count.
+    """
+    with pipeline.lock:
+        return pipeline.active
 
 
 async def _claim_ready(pipeline: _Ahead | None) -> bool:
@@ -855,15 +958,23 @@ async def _claim_ready(pipeline: _Ahead | None) -> bool:
         True when the caller should claim again. False when planning is finished
         and nothing is pending.
     """
-    if pipeline is None or pipeline.planner_done or pipeline.stop:
+    if pipeline is None or pipeline.stop:
+        return False
+    if _pipeline_active(pipeline) > 0:
+        return True
+    if pipeline.planner_done:
         return False
     pipeline.claim_wake.clear()
-    if pipeline.planner_done or pipeline.stop:
+    if pipeline.stop:
         return False
-    if pipeline.active > 0:
+    if _pipeline_active(pipeline) > 0:
         return True
+    if pipeline.planner_done:
+        return False
     await pipeline.claim_wake.wait()
-    return True
+    if pipeline.stop:
+        return False
+    return _pipeline_active(pipeline) > 0 or not pipeline.planner_done
 
 
 def _release_session(pipeline: _Ahead | None, outcome: JobOutcome) -> None:
@@ -879,15 +990,16 @@ def _release_session(pipeline: _Ahead | None, outcome: JobOutcome) -> None:
     """
     if pipeline is None or outcome.status == PENDING:
         return
-    left = pipeline.remaining.get(outcome.trade_date)
-    if left is None:
-        return
-    left -= 1
-    if left > 0:
-        pipeline.remaining[outcome.trade_date] = left
-        return
-    pipeline.remaining.pop(outcome.trade_date, None)
-    pipeline.active = max(0, pipeline.active - 1)
+    with pipeline.lock:
+        left = pipeline.remaining.get(outcome.trade_date)
+        if left is None:
+            return
+        left -= 1
+        if left > 0:
+            pipeline.remaining[outcome.trade_date] = left
+            return
+        pipeline.remaining.pop(outcome.trade_date, None)
+        pipeline.active = max(0, pipeline.active - 1)
     pipeline.plan_wake.set()
 
 
@@ -976,6 +1088,7 @@ async def _drain_sessions(
     engine: Engine | None,
     plan_ahead: int = DEFAULT_PLAN_AHEAD,
     job_timeout: float = DEFAULT_JOB_TIMEOUT,
+    on_stop: Callable[[], None] | None = None,
 ) -> list[JobOutcome]:
     """Keep a few sessions planned while earlier sessions are still downloading.
 
@@ -1003,6 +1116,7 @@ async def _drain_sessions(
         plan_ahead: Sessions to keep planned. The claim loop does not drain to
             zero between them.
         job_timeout: Seconds before a claimed job is requeued.
+        on_stop: Called before in-flight tasks are cancelled.
 
     Returns:
         Outcomes in the order they were marked. ``newest`` claims the later
@@ -1070,6 +1184,7 @@ async def _drain_sessions(
             engine=engine,
             job_timeout=job_timeout,
             pipeline=pipeline,
+            on_stop=on_stop,
         )
     finally:
         pipeline.stop = True
@@ -1172,12 +1287,15 @@ async def _plan_ahead(
                 weekly_dte,
                 standard_dte,
                 roll_in_dte,
+                pipeline,
             )
-            if pending <= 0:
-                continue
-            pipeline.remaining[day] = pending
-            pipeline.active += 1
-            pipeline.claim_wake.set()
+            if pending > 0:
+                pipeline.claim_wake.set()
+    except Exception:
+        pipeline.stop = True
+        pipeline.plan_wake.set()
+        pipeline.claim_wake.set()
+        raise
     finally:
         pipeline.planner_done = True
         pipeline.claim_wake.set()
@@ -1212,6 +1330,7 @@ def _plan_one_day(
     weekly_dte: int,
     standard_dte: int,
     roll_in_dte: int,
+    pipeline: _Ahead,
 ) -> int:
     """Insert one session's jobs and return how many are pending.
 
@@ -1228,27 +1347,35 @@ def _plan_one_day(
         weekly_dte: VS3D weekly window.
         standard_dte: VS3D standard window.
         roll_in_dte: VS3D roll-in window.
+        pipeline: Buffer updated under its lock before the rows can be claimed.
 
     Returns:
         Pending jobs for ``day`` after the plan. Zero when the session was
-        already finished.
+        already finished. A positive count is already recorded on ``pipeline``.
     """
-    with _open_queue(database_url, queue, engine) as store:
-        run_plan(
-            candidates,
-            day,
-            day,
-            datasets=datasets,
-            max_dte=max_dte,
-            queue=store,
-            horizon_end=effective_end,
-            near_dte=near_dte,
-            weekly_dte=weekly_dte,
-            standard_dte=standard_dte,
-            roll_in_dte=roll_in_dte,
-            materialize=False,
-        )
-        return len(store.pending_jobs(start=day, end=day, datasets=datasets))
+    with pipeline.lock:
+        with _open_queue(database_url, queue, engine) as store:
+            run_plan(
+                candidates,
+                day,
+                day,
+                datasets=datasets,
+                max_dte=max_dte,
+                queue=store,
+                horizon_end=effective_end,
+                near_dte=near_dte,
+                weekly_dte=weekly_dte,
+                standard_dte=standard_dte,
+                roll_in_dte=roll_in_dte,
+                materialize=False,
+            )
+            pending = len(store.pending_jobs(start=day, end=day, datasets=datasets))
+        if pending <= 0:
+            return 0
+        pipeline.remaining[day] = pending
+        pipeline.active += 1
+        pipeline.generation += 1
+        return pending
 
 
 async def _execute_pool(
@@ -1380,6 +1507,7 @@ async def _execute_pool(
             engine=engine,
             plan_ahead=plan_ahead,
             job_timeout=job_timeout,
+            on_stop=pool.note_shutdown,
         )
 
 
