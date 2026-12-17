@@ -1,13 +1,14 @@
 """Account-wide ThetaData request cap and the per-machine backfill lock.
 
 Theta Terminal allows four concurrent HTTP requests for the whole Options
-Standard account. aiomultiprocess starts workers with the spawn context, so a
-semaphore created in that same context is passed through the pool initializer
-and installed in every child. Acquire and release hit one kernel semaphore,
-which is what keeps the cap shared across processes.
+Standard account. The gate starts at that cap. It is shared across worker
+processes and may probe one slot higher only after a window of completions
+shows the terminal kept up. A rejected probe, a 429, or a timeout brings the
+cap back down. The sustained limit stays at the account cap until a probe
+proves headroom.
 
 A separate exclusive lock file stops a second backfill or nightly on this
-machine from creating its own semaphore and doubling the cap. Workers do not
+machine from creating its own gate and doubling the cap. Workers do not
 take that lock; the parent holds it for the whole run.
 """
 
@@ -16,23 +17,34 @@ from __future__ import annotations
 import asyncio
 import errno
 import fcntl
+import logging
 import os
 import stat
 import time
-from collections.abc import AsyncGenerator, Generator
+from collections.abc import AsyncGenerator, Generator, Sequence
 from contextlib import asynccontextmanager, contextmanager
-from multiprocessing.sharedctypes import Synchronized
-from multiprocessing.synchronize import Semaphore as MpSemaphore
+from dataclasses import dataclass, replace
+from multiprocessing.sharedctypes import Synchronized, SynchronizedArray
+from multiprocessing.synchronize import Condition
 from pathlib import Path
 
 from aiomultiprocess.core import get_context
 
-from curator.thetadata.config import OPTIONS_STANDARD_CONCURRENCY
+from curator.thetadata.config import (
+    ABSOLUTE_CONCURRENCY_CEILING,
+    DEFAULT_CONCURRENCY_COOLDOWN,
+    DEFAULT_CONCURRENCY_LATENCY_RATIO,
+    DEFAULT_CONCURRENCY_WINDOW,
+    OPTIONS_STANDARD_CONCURRENCY,
+)
 from curator.thetadata.exceptions import ThetaDataMachineLockError
+from curator.thetadata.timing import add_stage
+
+logger = logging.getLogger(__name__)
 
 ACCOUNT_CONCURRENCY = OPTIONS_STANDARD_CONCURRENCY
 
-_request_slots: MpSemaphore | None = None
+_request_slots: AdaptiveGate | None = None
 _rate_limit_until: Synchronized[float] | None = None
 _lock_depth = 0
 _lock_file: int | None = None
@@ -160,32 +172,508 @@ def note_rate_limit(delay: float) -> float:
         return current
 
 
-def request_slots(limit: int | None = None) -> MpSemaphore:
-    """Return the process-wide ThetaData request semaphore.
-
-    The first call creates a spawn-context semaphore. Later calls in this
-    process reuse it so a pool and a client cannot each invent a cap of 4.
+@dataclass(frozen=True)
+class AimdState:
+    """One adaptive-gate decision's inputs and the cap it is holding.
 
     Args:
-        limit: Cap to use when this process has not created the semaphore yet.
-            ``None`` uses 4. Ignored once the semaphore exists, including in a
-            worker where the parent installed the semaphore.
+        limit: In-flight HTTP requests allowed right now, including a probe.
+        proven: Highest cap a completed window has justified. Starts at the
+            account floor. A probe does not raise this until the next window
+            shows a higher completion rate.
+        floor: Account cap. Latency alone does not step below it.
+        ceiling: Highest cap a probe may try.
+        baseline_rps: Completed requests per second of the last stable window.
+            Zero until the first window finishes.
+        baseline_latency: Median HTTP seconds of that same window. Zero until
+            the first window finishes.
+        probing: True while ``limit`` is one above ``proven`` and the current
+            window is the measurement.
+        cooldown_until: Monotonic time before which a new probe is refused.
+    """
+
+    limit: int
+    proven: int
+    floor: int
+    ceiling: int
+    baseline_rps: float
+    baseline_latency: float
+    probing: bool
+    cooldown_until: float
+
+
+@dataclass(frozen=True)
+class AimdDecision:
+    """The next gate state and why it changed.
+
+    Args:
+        state: Cap, baseline, and cooldown after this decision.
+        reason: ``baseline``, ``probe``, ``accept``, ``revert``, ``hold``,
+            ``rate_limit``, ``timeout``, or ``latency``.
+    """
+
+    state: AimdState
+    reason: str
+
+
+def _median(samples: Sequence[float]) -> float:
+    """Return the median of a non-empty latency window.
+
+    Args:
+        samples: HTTP durations in seconds.
 
     Returns:
-        The shared semaphore.
+        The middle value, or the mean of the two middle values. Zero when
+        ``samples`` is empty.
+    """
+    if not samples:
+        return 0.0
+    ordered = sorted(samples)
+    mid = len(ordered) // 2
+    if len(ordered) % 2:
+        return ordered[mid]
+    return (ordered[mid - 1] + ordered[mid]) / 2.0
+
+
+def aimd_on_failure(state: AimdState, *, kind: str, now: float, cooldown_s: float) -> AimdDecision:
+    """Cut the cap after a 429 or a timeout and lock out the next probe.
+
+    Args:
+        state: Cap before this failure.
+        kind: ``rate_limit`` halves the cap. ``timeout`` steps it down by one.
+            Either may land below the account floor. The climb back is another
+            measured probe.
+        now: Monotonic time of the failure.
+        cooldown_s: Seconds before another probe is allowed.
+
+    Returns:
+        The reduced state. The baseline is cleared so the next window measures
+        the new cap instead of comparing it with the old one.
+
+    Raises:
+        ValueError: ``kind`` is not ``rate_limit`` or ``timeout``.
+    """
+    if kind == "rate_limit":
+        limit = max(1, state.limit // 2)
+        reason = "rate_limit"
+    elif kind == "timeout":
+        limit = max(1, state.limit - 1)
+        reason = "timeout"
+    else:
+        raise ValueError("AIMD failure kind must be rate_limit or timeout")
+    proven = min(state.proven, limit)
+    updated = replace(
+        state,
+        limit=limit,
+        proven=proven,
+        baseline_rps=0.0,
+        baseline_latency=0.0,
+        probing=False,
+        cooldown_until=now + cooldown_s,
+    )
+    return AimdDecision(state=updated, reason=reason)
+
+
+def aimd_on_window(
+    state: AimdState,
+    *,
+    rps: float,
+    median_latency: float,
+    rate_limits: int,
+    timeouts: int,
+    now: float,
+    latency_ratio: float,
+    cooldown_s: float,
+) -> AimdDecision:
+    """Decide whether to keep, probe, or drop one in-flight slot.
+
+    The first clean window only records a baseline. A later clean window at
+    the proven cap starts a one-slot probe. That extra slot is kept only when
+    the following window completes more requests per second without the median
+    latency rising by more than ``latency_ratio``. A flat saturated window is
+    allowed to start the probe: requiring a gain before the extra slot exists
+    would never leave the account cap.
+
+    Args:
+        state: Cap and baseline at the start of the window.
+        rps: Completed requests per second over the window.
+        median_latency: Median HTTP duration of the window, in seconds.
+        rate_limits: HTTP 429 responses during the window.
+        timeouts: Timed-out attempts during the window.
+        now: Monotonic time at the end of the window.
+        latency_ratio: A probe is kept when the median stays at or below the
+            baseline times this factor. ``1.2`` allows a 20 percent rise.
+        cooldown_s: Seconds to wait after a rejected probe or a latency step-down.
+
+    Returns:
+        The next state. A 429 or a timeout in the window uses the same cut as
+        :func:`aimd_on_failure`.
+    """
+    if rate_limits:
+        return aimd_on_failure(state, kind="rate_limit", now=now, cooldown_s=cooldown_s)
+    if timeouts:
+        return aimd_on_failure(state, kind="timeout", now=now, cooldown_s=cooldown_s)
+    latency_ok = state.baseline_latency <= 0 or median_latency <= state.baseline_latency * latency_ratio
+    if state.probing:
+        if rps > state.baseline_rps and latency_ok:
+            updated = replace(
+                state,
+                proven=state.limit,
+                probing=False,
+                baseline_rps=rps,
+                baseline_latency=median_latency,
+            )
+            return AimdDecision(state=updated, reason="accept")
+        updated = replace(
+            state,
+            limit=state.proven,
+            probing=False,
+            cooldown_until=now + cooldown_s,
+        )
+        return AimdDecision(state=updated, reason="revert")
+    if state.baseline_rps <= 0:
+        updated = replace(state, baseline_rps=rps, baseline_latency=median_latency)
+        return AimdDecision(state=updated, reason="baseline")
+    if not latency_ok:
+        if state.limit > state.floor:
+            limit = state.limit - 1
+            updated = replace(
+                state,
+                limit=limit,
+                proven=min(state.proven, limit),
+                baseline_rps=0.0,
+                baseline_latency=0.0,
+                probing=False,
+                cooldown_until=now + cooldown_s,
+            )
+            return AimdDecision(state=updated, reason="latency")
+        updated = replace(state, probing=False, cooldown_until=now + cooldown_s)
+        return AimdDecision(state=updated, reason="latency")
+    if now >= state.cooldown_until and state.limit == state.proven and state.limit < state.ceiling:
+        updated = replace(state, limit=state.proven + 1, probing=True)
+        return AimdDecision(state=updated, reason="probe")
+    updated = replace(state, baseline_rps=rps, baseline_latency=median_latency)
+    return AimdDecision(state=updated, reason="hold")
+
+
+class AdaptiveGate:
+    """Cross-process cap on in-flight ThetaData HTTP requests.
+
+    ``acquire`` and ``release`` match a semaphore so existing callers keep
+    working. The limit starts at the account cap. Completions, 429s, and
+    timeouts move it. In-flight requests are not cancelled when the limit
+    drops; new acquires wait until the count is back under the limit.
+
+    Args:
+        limit: Starting cap. Clamped to 1 through 4.
+        ceiling: Highest probe. ``None`` keeps the ceiling equal to ``limit``,
+            so a caller that only asked for a fixed cap never goes above it.
+        window: Completions between decisions.
+        latency_ratio: Maximum median-latency growth that still accepts a probe.
+        cooldown_s: Seconds to wait after a backoff before the next probe.
+    """
+
+    def __init__(
+        self,
+        limit: int,
+        *,
+        ceiling: int | None = None,
+        window: int = DEFAULT_CONCURRENCY_WINDOW,
+        latency_ratio: float = DEFAULT_CONCURRENCY_LATENCY_RATIO,
+        cooldown_s: float = DEFAULT_CONCURRENCY_COOLDOWN,
+    ) -> None:
+        """Create the shared counters for one backfill.
+
+        Args:
+            limit: Starting in-flight cap. Values above 4 are rejected.
+            ceiling: Probe ceiling. ``None`` uses ``limit``.
+            window: Completions per decision. Must be at least 1.
+            latency_ratio: Latency slack. Must be at least 1.
+            cooldown_s: Probe lockout after a backoff. Must be at least 0.
+
+        Raises:
+            ValueError: A bound is outside the range the gate can enforce.
+        """
+        start = clamp_concurrency(limit)
+        cap = start if ceiling is None else int(ceiling)
+        if cap < start:
+            raise ValueError("concurrency ceiling must be >= the starting cap")
+        if cap > ABSOLUTE_CONCURRENCY_CEILING:
+            raise ValueError(f"concurrency ceiling cannot exceed {ABSOLUTE_CONCURRENCY_CEILING}")
+        if window < 1:
+            raise ValueError("concurrency window must be >= 1")
+        if latency_ratio < 1:
+            raise ValueError("latency ratio must be >= 1")
+        if cooldown_s < 0:
+            raise ValueError("concurrency cooldown must be >= 0")
+        ctx = get_context()
+        self._floor = start
+        self._ceiling = cap
+        self._window = window
+        self._latency_ratio = latency_ratio
+        self._cooldown_s = cooldown_s
+        self._limit: Synchronized[int] = ctx.Value("i", start)
+        self._proven: Synchronized[int] = ctx.Value("i", start)
+        self._inflight: Synchronized[int] = ctx.Value("i", 0)
+        self._baseline_rps: Synchronized[float] = ctx.Value("d", 0.0)
+        self._baseline_latency: Synchronized[float] = ctx.Value("d", 0.0)
+        self._probing: Synchronized[int] = ctx.Value("i", 0)
+        self._cooldown_until: Synchronized[float] = ctx.Value("d", 0.0)
+        self._window_count: Synchronized[int] = ctx.Value("i", 0)
+        self._window_started: Synchronized[float] = ctx.Value("d", 0.0)
+        self._rate_limits: Synchronized[int] = ctx.Value("i", 0)
+        self._timeouts: Synchronized[int] = ctx.Value("i", 0)
+        self._latencies: SynchronizedArray[float] = ctx.Array("d", window)
+        self._cond: Condition = ctx.Condition()
+
+    def acquire(self, block: bool = True, timeout: float | None = None) -> bool:
+        """Take one in-flight slot, waiting while the cap is full.
+
+        Args:
+            block: When false, return immediately if the cap is full.
+            timeout: Seconds to wait. ``None`` waits until a slot is free.
+
+        Returns:
+            True when a slot was taken. False when ``block`` is false or
+            ``timeout`` expired first.
+        """
+        with self._cond:
+            if not block:
+                if int(self._inflight.value) >= int(self._limit.value):
+                    return False
+                self._inflight.value = int(self._inflight.value) + 1
+                return True
+            deadline = None if timeout is None else time.monotonic() + timeout
+            while int(self._inflight.value) >= int(self._limit.value):
+                remaining = None if deadline is None else deadline - time.monotonic()
+                if remaining is not None and remaining <= 0:
+                    return False
+                if not self._cond.wait(remaining):
+                    return False
+            self._inflight.value = int(self._inflight.value) + 1
+            return True
+
+    def release(self) -> None:
+        """Return one in-flight slot and wake a waiter.
+
+        Returns:
+            None. Releasing more times than acquire has been called does not
+            drive the count negative.
+        """
+        with self._cond:
+            if int(self._inflight.value) > 0:
+                self._inflight.value = int(self._inflight.value) - 1
+            self._cond.notify_all()
+
+    def get_value(self) -> int:
+        """Return how many new requests can start without waiting.
+
+        Returns:
+            ``limit - inflight``, or zero when the cap is already full. This
+            matches the reading tests take from a semaphore.
+        """
+        with self._cond:
+            return max(0, int(self._limit.value) - int(self._inflight.value))
+
+    @property
+    def limit(self) -> int:
+        """Return the current in-flight cap, including an unproven probe.
+
+        Returns:
+            The shared limit.
+        """
+        with self._cond:
+            return int(self._limit.value)
+
+    @property
+    def proven(self) -> int:
+        """Return the highest cap a measured window has kept.
+
+        Returns:
+            The shared proven cap. It starts at the account floor.
+        """
+        with self._cond:
+            return int(self._proven.value)
+
+    @property
+    def inflight(self) -> int:
+        """Return how many slots are held.
+
+        Returns:
+            The shared in-flight count.
+        """
+        with self._cond:
+            return int(self._inflight.value)
+
+    def observe_success(self, latency_s: float) -> None:
+        """Record one completed HTTP body and maybe move the cap.
+
+        Args:
+            latency_s: Seconds the body took after the slot was acquired.
+                Negative values are treated as zero.
+
+        Returns:
+            None. The window resets after a decision.
+        """
+        with self._cond:
+            now = time.monotonic()
+            count = int(self._window_count.value)
+            if count == 0:
+                self._window_started.value = now
+            if count < self._window:
+                self._latencies[count] = max(0.0, latency_s)
+                count += 1
+                self._window_count.value = count
+            if count < self._window:
+                return
+            elapsed = max(now - float(self._window_started.value), 1e-6)
+            samples = [float(self._latencies[index]) for index in range(self._window)]
+            decision = aimd_on_window(
+                self._state(),
+                rps=self._window / elapsed,
+                median_latency=_median(samples),
+                rate_limits=int(self._rate_limits.value),
+                timeouts=int(self._timeouts.value),
+                now=now,
+                latency_ratio=self._latency_ratio,
+                cooldown_s=self._cooldown_s,
+            )
+            self._apply(decision)
+            self._reset_window()
+
+    def observe_rate_limit(self) -> None:
+        """Halve the cap after HTTP 429 and discard the open window.
+
+        Returns:
+            None. The shared 429 cooldown is separate and still delays the
+            next acquire's caller.
+        """
+        with self._cond:
+            decision = aimd_on_failure(
+                self._state(),
+                kind="rate_limit",
+                now=time.monotonic(),
+                cooldown_s=self._cooldown_s,
+            )
+            self._apply(decision)
+            self._reset_window()
+
+    def observe_timeout(self) -> None:
+        """Step the cap down by one after a timed-out attempt.
+
+        Returns:
+            None. The open window is discarded so the timeout is not counted
+            twice.
+        """
+        with self._cond:
+            decision = aimd_on_failure(
+                self._state(),
+                kind="timeout",
+                now=time.monotonic(),
+                cooldown_s=self._cooldown_s,
+            )
+            self._apply(decision)
+            self._reset_window()
+
+    def _state(self) -> AimdState:
+        """Copy the shared counters into one decision record.
+
+        Returns:
+            The current cap, baseline, and cooldown. The caller holds ``_cond``.
+        """
+        return AimdState(
+            limit=int(self._limit.value),
+            proven=int(self._proven.value),
+            floor=self._floor,
+            ceiling=self._ceiling,
+            baseline_rps=float(self._baseline_rps.value),
+            baseline_latency=float(self._baseline_latency.value),
+            probing=bool(int(self._probing.value)),
+            cooldown_until=float(self._cooldown_until.value),
+        )
+
+    def _apply(self, decision: AimdDecision) -> None:
+        """Store a decision and wake waiters when the cap rises.
+
+        Args:
+            decision: Next state. The caller holds ``_cond``.
+
+        Returns:
+            None.
+        """
+        previous = int(self._limit.value)
+        state = decision.state
+        self._limit.value = state.limit
+        self._proven.value = state.proven
+        self._baseline_rps.value = state.baseline_rps
+        self._baseline_latency.value = state.baseline_latency
+        self._probing.value = 1 if state.probing else 0
+        self._cooldown_until.value = state.cooldown_until
+        if state.limit > previous:
+            self._cond.notify_all()
+        if decision.reason not in {"hold", "baseline"} or state.limit != previous:
+            logger.info(
+                "ThetaData concurrency limit=%s proven=%s reason=%s",
+                state.limit,
+                state.proven,
+                decision.reason,
+            )
+
+    def _reset_window(self) -> None:
+        """Drop the samples that produced the last decision.
+
+        Returns:
+            None. The caller holds ``_cond``.
+        """
+        self._window_count.value = 0
+        self._rate_limits.value = 0
+        self._timeouts.value = 0
+
+
+def request_slots(
+    limit: int | None = None,
+    *,
+    ceiling: int | None = None,
+    window: int = DEFAULT_CONCURRENCY_WINDOW,
+    latency_ratio: float = DEFAULT_CONCURRENCY_LATENCY_RATIO,
+    cooldown_s: float = DEFAULT_CONCURRENCY_COOLDOWN,
+) -> AdaptiveGate:
+    """Return the process-wide ThetaData request gate.
+
+    The first call creates a spawn-context gate. Later calls in this process
+    reuse it, including the ceiling from that first call, so a pool and a
+    client cannot each invent a cap.
+
+    Args:
+        limit: Starting cap when this process has not created the gate yet.
+            ``None`` uses 4. Ignored once the gate exists.
+        ceiling: Probe ceiling for that first call. ``None`` keeps the ceiling
+            equal to the starting cap.
+        window: Completions between decisions on the first call.
+        latency_ratio: Latency slack on the first call.
+        cooldown_s: Probe lockout on the first call.
+
+    Returns:
+        The shared gate.
     """
     global _request_slots
     if _request_slots is None:
-        chosen = clamp_concurrency(ACCOUNT_CONCURRENCY if limit is None else limit)
-        _request_slots = get_context().Semaphore(chosen)
+        chosen = ACCOUNT_CONCURRENCY if limit is None else limit
+        _request_slots = AdaptiveGate(
+            chosen,
+            ceiling=ceiling,
+            window=window,
+            latency_ratio=latency_ratio,
+            cooldown_s=cooldown_s,
+        )
     return _request_slots
 
 
-def install_request_slots(slots: MpSemaphore) -> None:
-    """Install the parent's request semaphore inside a worker process.
+def install_request_slots(slots: AdaptiveGate) -> None:
+    """Install the parent's request gate inside a worker process.
 
     Args:
-        slots: Semaphore created in the parent and passed through pool initargs.
+        slots: Gate created in the parent and passed through pool initargs.
     """
     global _request_slots
     _request_slots = slots
@@ -210,16 +698,20 @@ async def account_request_slot(limit: int | None = None) -> AsyncGenerator[None,
     """Hold one account-wide ThetaData HTTP slot until the response is consumed.
 
     Acquire runs in a thread so a full gate does not block the event loop.
-    The slot stays held across ``yield``, which covers the whole streamed body.
+    The slot stays held across ``yield``. Callers release it before parsing
+    and before the database write. Time spent waiting for the slot is recorded
+    on the current stage meter as ``http_wait_s``.
 
     Args:
-        limit: Cap used if this process has not created the semaphore yet.
+        limit: Cap used if this process has not created the gate yet.
 
     Yields:
         None while the slot is held.
     """
     slots = request_slots(limit)
+    started = time.perf_counter()
     await asyncio.to_thread(slots.acquire)
+    add_stage("http_wait_s", time.perf_counter() - started)
     try:
         yield
     finally:

@@ -212,29 +212,56 @@ class _Client:
         return ()
 
 
-def test_claim_is_newest_first_and_oldest_reverses_it() -> None:
-    """The default claim takes the newest session, and oldest restores ascending order."""
+def _expected_claim_keys(order: str) -> list[tuple[date, date, str]]:
+    """Return the interval-aware claim order for the two-expiration fixture.
+
+    Args:
+        order: ``newest`` or ``oldest``.
+
+    Returns:
+        Twelve keys. Quotes at 60 seconds come before quotes at 900 seconds.
+        Daily rows sort after both, and their expiration direction follows ``order``.
+    """
+    near = date(2022, 5, 20)
+    far = date(2022, 6, 17)
+    days = [date(2022, 5, 18), date(2022, 5, 17), date(2022, 5, 16)]
+    if order == ORDER_OLDEST:
+        days = list(reversed(days))
+    keys: list[tuple[date, date, str]] = []
+    for day in days:
+        keys.append((day, near, "quotes"))
+        keys.append((day, far, "quotes"))
+        if order == ORDER_OLDEST:
+            keys.append((day, near, "eod"))
+            keys.append((day, far, "eod"))
+        else:
+            keys.append((day, far, "eod"))
+            keys.append((day, near, "eod"))
+    return keys
+
+
+def test_claim_is_newest_first_and_heavy_bars_follow_short_ones() -> None:
+    """The default claim takes the newest session and the 1-minute job first."""
     store = _queue_two_expirations()
     newest_day = date(2022, 5, 18)
     first = store.claim(2)
     assert [job.trade_date for job in first] == [newest_day, newest_day]
+    assert [job.interval_s for job in first] == [60, 900]
     rest = store.claim(20)
     claimed = first + rest
     keys = _keys(claimed)
-    assert len(keys) == 12
-    assert keys == sorted(keys, reverse=True)
-    assert keys[0] == (newest_day, date(2022, 6, 17), "quotes")
+    assert keys == _expected_claim_keys(ORDER_NEWEST)
     assert keys[-1][0] == date(2022, 5, 16)
     for job in claimed:
         store.mark(job, "pending", 0)
     oldest = store.claim(20, order=ORDER_OLDEST)
     old_keys = _keys(oldest)
-    assert old_keys == sorted(old_keys)
-    assert old_keys == list(reversed(keys))
+    assert old_keys == _expected_claim_keys(ORDER_OLDEST)
+    assert old_keys != list(reversed(keys))
     sql = " ".join(claim_sql().lower().split())
-    assert 'order by "date" desc, expiration desc, dataset desc' in sql
+    assert 'order by "date" desc, interval_s asc nulls last, expiration desc, dataset desc' in sql
     oldest_sql = " ".join(claim_sql(order=ORDER_OLDEST).lower().split())
-    assert 'order by "date", expiration, dataset' in oldest_sql
+    assert 'order by "date" asc, interval_s asc nulls last, expiration asc, dataset asc' in oldest_sql
     assert "desc" not in oldest_sql
     with pytest.raises(ProgressError) as caught:
         claim_sql(order="date; select")
@@ -343,16 +370,16 @@ def test_backfill_drains_the_newest_session_before_planning_an_older_one(
     """A fresh run loads 2024-01-04 before it queues 2024-01-02."""
     seen: list[PlanJob] = []
     queue = ProgressStore()
-    _install(monkeypatch, seen, queue, watch=(JAN2, JAN3))
+    _install(monkeypatch, seen, queue, watch=None)
     report = _load(queue, tmp_path / "newest.lock", ORDER_NEWEST)
     assert report.jobs_failed == 0
     assert _keys(seen) == [
-        (JAN4, FAR, "quotes"),
         (JAN4, NEAR, "quotes"),
-        (JAN3, FAR, "quotes"),
+        (JAN4, FAR, "quotes"),
         (JAN3, NEAR, "quotes"),
-        (JAN2, FAR, "quotes"),
+        (JAN3, FAR, "quotes"),
         (JAN2, NEAR, "quotes"),
+        (JAN2, FAR, "quotes"),
     ]
 
 
@@ -360,7 +387,7 @@ def test_order_oldest_walks_forward(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     """``--order oldest`` plans 2024-01-02 before it queues 2024-01-04."""
     seen: list[PlanJob] = []
     queue = ProgressStore()
-    _install(monkeypatch, seen, queue, watch=(JAN3, JAN4))
+    _install(monkeypatch, seen, queue, watch=None)
     report = _load(queue, tmp_path / "oldest.lock", ORDER_OLDEST)
     assert report.jobs_failed == 0
     assert _keys(seen) == [
@@ -398,10 +425,10 @@ def test_resume_starts_at_the_newest_unfinished_session(tmp_path: Path, monkeypa
     assert report.jobs_failed == 0
     assert _keys(seen) == [
         (JAN4, NEAR, "quotes"),
-        (JAN3, FAR, "quotes"),
         (JAN3, NEAR, "quotes"),
-        (JAN2, FAR, "quotes"),
+        (JAN3, FAR, "quotes"),
         (JAN2, NEAR, "quotes"),
+        (JAN2, FAR, "quotes"),
     ]
     assert seen[0].trade_date == JAN4
     assert all(job.trade_date == JAN3 for job in seen[1:3])
@@ -661,11 +688,20 @@ def test_postgres_claim_sorts_returning_rows() -> None:
     rows = _scrambled_claim_rows()
     newest = PostgresProgressStore(cast(Connection, _ClaimConnection(rows)))
     keys = _keys(newest.claim(10))
-    assert keys == sorted(keys, reverse=True)
+    assert keys == [
+        (date(2022, 5, 18), date(2022, 6, 17), "quotes"),
+        (date(2022, 5, 18), date(2022, 5, 20), "eod"),
+        (date(2022, 5, 16), date(2022, 6, 17), "quotes"),
+        (date(2022, 5, 16), date(2022, 5, 20), "eod"),
+    ]
     oldest = PostgresProgressStore(cast(Connection, _ClaimConnection(rows)))
     old_keys = _keys(oldest.claim(10, order=ORDER_OLDEST))
-    assert old_keys == sorted(old_keys)
-    assert old_keys == list(reversed(keys))
+    assert old_keys == [
+        (date(2022, 5, 16), date(2022, 6, 17), "quotes"),
+        (date(2022, 5, 16), date(2022, 5, 20), "eod"),
+        (date(2022, 5, 18), date(2022, 6, 17), "quotes"),
+        (date(2022, 5, 18), date(2022, 5, 20), "eod"),
+    ]
 
 
 def test_resume_skips_finished_sessions_without_loads_or_writes(
@@ -753,12 +789,12 @@ def test_resume_skips_finished_sessions_without_loads_or_writes(
     )
     assert report.jobs_failed == 0
     assert _keys(seen) == [
-        (JAN3, FAR, "quotes"),
         (JAN3, NEAR, "quotes"),
-        (JAN2, FAR, "quotes"),
+        (JAN3, FAR, "quotes"),
         (JAN2, NEAR, "quotes"),
+        (JAN2, FAR, "quotes"),
     ]
-    assert at_first == [writes_before + 2]
+    assert writes_before + 2 <= at_first[0] <= writes_before + 4
     assert queue.writes - writes_before == 8
     assert queue.unfinished_calls == 1
     assert queue.census_calls == 1

@@ -382,7 +382,7 @@ def test_claim_sql_uses_skip_locked_and_insert_keeps_conflicts() -> None:
     assert "returning" in sql
     assert "status = 'pending'" in sql
     assert "status = 'running'" in sql
-    assert 'order by "date" desc, expiration desc, dataset desc' in sql
+    assert 'order by "date" desc, interval_s asc nulls last, expiration desc, dataset desc' in sql
     assert "://" not in sql
     compiled = str(pending_insert_statement().compile(dialect=postgresql.dialect()))
     normalized = " ".join(compiled.lower().split())

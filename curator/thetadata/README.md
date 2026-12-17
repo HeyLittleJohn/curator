@@ -19,7 +19,7 @@ The URL comes from `--database-url` or `THETADATA_DATABASE_URL` and is not print
 
 v3 timestamps are zone-less America/New_York wall times. `curator.thetadata.time.parse_thetadata_timestamp` applies DST and returns a timestamptz value. Strikes are `numeric(12, 3)`, not floats. `quotes` is partitioned by Eastern month on `ts`. A load that includes quotes creates any missing month for the range, and the next three months, once before workers start. Months that already exist are not locked. `underlying_price` is stored for greeks and IV only and is not the SPX spot source.
 
-The Python backfill uses curator's aiomultiprocess pool: one uvloop event loop per worker process, and child concurrency 1. `--workers` defaults to 4. In-flight HTTP requests share one `multiprocessing` semaphore created in the parent's spawn context and installed in every worker. The default cap is 4 and can be lowered, never raised. A lock file (`THETADATA_LOCK_PATH`, default `/tmp/curator-theta.lock`) stops a second backfill or nightly on the same machine from starting and doubling that cap. The client streams CSV or NDJSON for Options Standard endpoints only: option expirations, strikes, contracts, quote, OHLC, open interest, EOD, and first-order greeks with IV. `greeks/all`, second- and third-order greeks, and `trade_greeks` raise a subscription error before any request is sent.
+The Python backfill uses curator's aiomultiprocess pool: one uvloop event loop per worker process, and child concurrency 1. `--workers` defaults to 8. In-flight HTTP requests share one gate created in the parent's spawn context and installed in every worker. The gate starts at 4, the Options Standard account cap, and can be lowered. It probes one slot higher, up to `THETADATA_API_CONCURRENCY_MAX` (default 8), only after a window of completions shows a higher request rate without latency rising more than 20 percent. A 429, a timeout, or a failed probe brings it back down, and the sustained cap stays at 4 until that proof. The HTTP slot is released before the body is parsed and before the database write, so the extra workers keep the account busy. A lock file (`THETADATA_LOCK_PATH`, default `/tmp/curator-theta.lock`) stops a second backfill or nightly on the same machine from starting and doubling that cap. The client streams CSV or NDJSON for Options Standard endpoints only: option expirations, strikes, contracts, quote, OHLC, open interest, EOD, and first-order greeks with IV. `greeks/all`, second- and third-order greeks, and `trade_greeks` raise a subscription error before any request is sent.
 
 ## Planner
 
@@ -31,7 +31,7 @@ The command prints counts only. Expirations come from `option/list/expirations?s
 
 A job is one dataset, one session, and one listed expiration selected to match VolSignals 3D. Calendar DTE 0 through 40 keeps every listed expiration. Weekly Fridays that are not the third Friday are kept through 50. Monthlies (the third Friday, or the Thursday before it when that Friday is an NYSE holiday), quarterlies (those monthlies in March, June, September, and December), and end-of-month (the last listed weekday expiration of the month) are kept through 183, plus the next one of those dates through 220. Dates are never invented. Quotes, OHLC, and first-order greeks use 60-second bars when calendar DTE is 0 through 5 and 900-second bars otherwise. Open interest and EOD are daily, store no interval, and cover the full strike chain. `--max-dte` is an optional extra cap. `--near-dte`, `--weekly-dte`, `--standard-dte`, and `--roll-in-dte` override the windows.
 
-`backfill` plans and drains one session at a time, newest session first, so a multi-year range is not queued before the latest session downloads. `--order oldest` walks forward. `nightly` stays oldest-first inside its lookback. A failed job stores sanitized failure text on `theta.progress.error`. Failures log a sanitized traceback under `~/curator/.logs/`; `--debug` prints it.
+`backfill` keeps about two sessions planned ahead of the one it is downloading, newest session first, so a multi-year range is not queued before the latest session downloads. `--order oldest` walks forward. `nightly` stays oldest-first inside its lookback. A failed job stores sanitized failure text on `theta.progress.error`. A job that exceeds `THETADATA_JOB_TIMEOUT` (default 900 seconds) is requeued once, then failed with reason `timeout`. Failures log a sanitized traceback under `~/curator/.logs/`; `--debug` prints it.
 
 The live expiration list has returned 2305 dates from 2012-06-01 through 2089-06-30. That last date is decades past listed SPXW series and is treated as a ThetaData placeholder. Expirations more than 10 years of 366 days after the plan end are counted as placeholders and dropped. That horizon is not a `max_dte` cap. Dates before the first session simply have negative DTE and produce no jobs.
 
@@ -39,9 +39,9 @@ The live expiration list has returned 2305 dates from 2012-06-01 through 2089-06
 
 ## Backfill order
 
-`curator theta backfill` loads the newest NYSE session first and finishes that session before it plans the next older one. The walk stops at the 2022-05-16 floor. `--order oldest` restores the forward walk. An interrupted run resumes at the newest unfinished session, skipping sessions that are already done or empty.
+`curator theta backfill` loads the newest NYSE session first and keeps the next session planned while that work is still in flight. The walk stops at the 2022-05-16 floor. `--order oldest` restores the forward walk. An interrupted run resumes at the newest unfinished session, skipping sessions that are already done or empty.
 
-The backfill claims inside the session it is draining, so the worker pool does not start the next session early. The claim statement still orders by session date, then expiration, then dataset. `newest` is `date DESC, expiration DESC, dataset DESC`, a backward scan of `ix_progress_claim`. Within a session that is the later expiration first, then the dataset name descending: `quotes`, `open_interest`, `ohlc`, `greeks_first_order`, `eod`. `oldest` is `date, expiration, dataset` ascending. A claim that spans dates can include the tail of one session and the head of the next. It cannot skip ahead to an older session while a newer one still has a pending job.
+The claim statement orders by session date, then the shorter bar, then expiration, then dataset. `newest` is `date DESC, interval_s ASC NULLS LAST, expiration DESC, dataset DESC`. A 1-minute chain is claimed before a 15-minute chain, and a daily row sorts last. `oldest` keeps that interval direction: `date ASC, interval_s ASC NULLS LAST, expiration ASC, dataset ASC`. It is not the reverse of newest. `ix_progress_claim` is still `(date, expiration, dataset)`; the new order does not match that index exactly, and the sort of the pending rows is applied after `RETURNING`. A claim that spans dates can include the tail of one session and the head of the next. It cannot skip ahead to an older session while a newer one still has a pending job.
 
 `load-day` is one session. `nightly` keeps the forward walk over its lookback.
 
@@ -53,17 +53,24 @@ Without `THETADATA_DATABASE_URL` the queue stays in memory. With a URL, rows are
 uv run curator theta nightly [--lookback 10] [--wait]
 ```
 
-The command plans today and any unfinished NYSE sessions in the lookback, then loads them oldest session first. The default lookback is 10 sessions and never starts before 2022-05-16. Before 17:15 America/New_York it exits 0. `--wait` sleeps until then. Weekends and NYSE holidays exit 0. A finished window makes no requests and writes nothing. Job failures exit non-zero. The run holds the same lock file and uses the same worker pool and 4-request cap as `backfill`. Counts only. The systemd user timer and the enable steps are in `docs/theta-nightly.md`.
+The command plans today and any unfinished NYSE sessions in the lookback, then loads them oldest session first. The default lookback is 10 sessions and never starts before 2022-05-16. Before 17:15 America/New_York it exits 0. `--wait` sleeps until then. Weekends and NYSE holidays exit 0. A finished window makes no requests and writes nothing. Job failures exit non-zero. The run holds the same lock file and uses the same worker pool and shared request gate as `backfill`. Counts only. The systemd user timer and the enable steps are in `docs/theta-nightly.md`.
 
 ## Request timeouts
 
-Full-chain history (`option/history/ohlc` with every strike) can sit silent for 40-50 seconds before the first byte. A single contract is about a second. The client uses two socket timeouts and no total deadline, so a body that keeps arriving is not cut off:
+Full-chain history (`option/history/ohlc` with every strike) can sit silent for 40-50 seconds before the first byte. A single contract is about a second. The client uses a connect timeout, a per-read timeout, and a total timeout for the whole attempt. A body that keeps trickling is cut off at the total. A job that is still running when `job_timeout` elapses is requeued once and then failed, so one hung stream does not idle the other workers.
 
 | Setting | Environment variable | Default | Meaning |
 | --- | --- | --- | --- |
 | `api_connect_timeout` | `THETADATA_API_CONNECT_TIMEOUT` | 10 seconds | Time to open the TCP connection |
 | `api_read_timeout` | `THETADATA_API_READ_TIMEOUT` | 120 seconds | Time to wait for the next bytes |
+| `api_total_timeout` | `THETADATA_API_TOTAL_TIMEOUT` | 300 seconds | Time for one whole attempt, including a trickling body |
+| `job_timeout` | `THETADATA_JOB_TIMEOUT` | 900 seconds | Wall clock for one claimed job, including retries and the database write |
 | `api_timeout` | `THETADATA_API_TIMEOUT` | unset | Legacy read timeout. Used only when `THETADATA_API_READ_TIMEOUT` is not set |
+| `plan_ahead` | `THETADATA_PLAN_AHEAD` | 2 | Sessions kept planned while earlier sessions are still downloading |
+| `api_concurrency_max` | `THETADATA_API_CONCURRENCY_MAX` | 8 | Highest HTTP concurrency a measured probe may try |
+| `api_concurrency_window` | `THETADATA_API_CONCURRENCY_WINDOW` | 50 | Completed requests between gate decisions |
+| `api_concurrency_latency_ratio` | `THETADATA_API_CONCURRENCY_LATENCY_RATIO` | 1.2 | Probe is rejected when median latency grows by more than this |
+| `api_concurrency_cooldown` | `THETADATA_API_CONCURRENCY_COOLDOWN` | 30 seconds | Wait after a 429, a timeout, or a rejected probe before raising the cap |
 
 `api_max_retries` (`THETADATA_API_MAX_RETRIES`, default 3) is how many times a read timeout, disconnect, or transient HTTP status is tried again after the first attempt. The delay ceiling starts at `api_backoff_base` (`THETADATA_API_BACKOFF_BASE`, default 0.25 seconds) and doubles until `api_backoff_cap` (`THETADATA_API_BACKOFF_CAP`, default 8 seconds). Each wait is chosen at random between 0 and that ceiling.
 

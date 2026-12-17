@@ -40,8 +40,25 @@ ROLL_IN_EXPIRATION_DTE: int = 220
 
 # ThetaData Options Standard allows 4 concurrent requests for the whole account.
 OPTIONS_STANDARD_CONCURRENCY = 4
-# Worker processes default to that cap. A larger pool only queues behind the semaphore.
-DEFAULT_BACKFILL_WORKERS: int = OPTIONS_STANDARD_CONCURRENCY
+# Worker processes stay above the HTTP cap so a slot can be reused while another
+# worker parses or writes. The HTTP gate still starts at the account cap.
+DEFAULT_BACKFILL_WORKERS: int = 8
+# Probe ceiling for the adaptive gate. The sustained limit stays at the account
+# cap until a measured window shows headroom.
+DEFAULT_CONCURRENCY_CEILING: int = 8
+# Hard stop so a bad setting cannot open an unbounded number of connections.
+ABSOLUTE_CONCURRENCY_CEILING: int = 32
+DEFAULT_CONCURRENCY_WINDOW: int = 50
+DEFAULT_CONCURRENCY_LATENCY_RATIO: float = 1.2
+DEFAULT_CONCURRENCY_COOLDOWN: float = 30.0
+# One HTTP attempt, including a body that keeps trickling. Above the read timeout.
+DEFAULT_REQUEST_TOTAL_TIMEOUT: float = 300.0
+# Whole job, including retries and the database write. A hung worker is requeued.
+DEFAULT_JOB_TIMEOUT: float = 900.0
+# Sessions kept planned ahead of the one currently draining.
+DEFAULT_PLAN_AHEAD: int = 2
+# Bytes of a history body kept in memory. Larger bodies spill to a temp file.
+REQUEST_SPOOL_MAX_BYTES: int = 8 * 1024 * 1024
 # Consecutive http_429 or terminal-unreachable job failures that stop a run.
 # The client has already retried each failure. Unclaimed jobs stay pending.
 CIRCUIT_FAILURE_LIMIT: int = 10
@@ -86,8 +103,16 @@ class Settings(BaseSettings):
         description=(
             "Seconds to wait for the next bytes from Theta Terminal. "
             "Full-chain history can sit silent for longer than one contract. "
-            "A body that keeps arriving is not under a total deadline. "
+            "A body that keeps arriving is still bounded by api_total_timeout. "
             "Env: THETADATA_API_READ_TIMEOUT."
+        ),
+    )
+    api_total_timeout: float = Field(
+        default=DEFAULT_REQUEST_TOTAL_TIMEOUT,
+        description=(
+            "Seconds for one whole HTTP attempt, including a body that trickles. "
+            "Env: THETADATA_API_TOTAL_TIMEOUT. This is what stops a hung stream "
+            "when the per-read timeout does not fire."
         ),
     )
     api_timeout: float | None = Field(
@@ -151,7 +176,37 @@ class Settings(BaseSettings):
     )
     api_rate_limit: int = Field(
         default=OPTIONS_STANDARD_CONCURRENCY,
-        description="Account-wide in-flight request cap, shared by every worker. Configurable down, never above 4.",
+        description=(
+            "Starting account-wide in-flight request cap, shared by every worker. "
+            "Configurable down, never above 4. The adaptive gate may probe above this "
+            "only after a measured window shows headroom, and only up to api_concurrency_max."
+        ),
+    )
+    api_concurrency_max: int = Field(
+        default=DEFAULT_CONCURRENCY_CEILING,
+        description=(
+            "Highest in-flight HTTP count the adaptive gate may probe. Default 8. "
+            "The sustained cap stays at api_rate_limit until a probe proves headroom. "
+            "Env: THETADATA_API_CONCURRENCY_MAX."
+        ),
+    )
+    api_concurrency_window: int = Field(
+        default=DEFAULT_CONCURRENCY_WINDOW,
+        description="Completed requests between adaptive-gate decisions. Env: THETADATA_API_CONCURRENCY_WINDOW.",
+    )
+    api_concurrency_latency_ratio: float = Field(
+        default=DEFAULT_CONCURRENCY_LATENCY_RATIO,
+        description=(
+            "A probe is rejected when median latency exceeds the previous window by more than this factor. "
+            "1.2 means 20 percent. Env: THETADATA_API_CONCURRENCY_LATENCY_RATIO."
+        ),
+    )
+    api_concurrency_cooldown: float = Field(
+        default=DEFAULT_CONCURRENCY_COOLDOWN,
+        description=(
+            "Seconds to wait after a 429, a timeout, or a rejected probe before raising the cap again. "
+            "Env: THETADATA_API_CONCURRENCY_COOLDOWN."
+        ),
     )
     lock_path: Path = Field(
         default=Path("/tmp/curator-theta.lock"),
@@ -175,7 +230,23 @@ class Settings(BaseSettings):
     # Worker settings
     worker_count: Optional[int] = Field(
         default=None,
-        description="Number of worker processes (defaults to 4, the Options Standard concurrency cap)",
+        description=(
+            "Worker processes. Default 8, above the account HTTP cap, so a slot can be "
+            "reused while another worker parses or writes. Env: THETADATA_WORKER_COUNT."
+        ),
+    )
+    job_timeout: float = Field(
+        default=DEFAULT_JOB_TIMEOUT,
+        description=(
+            "Seconds before a claimed job is treated as stuck. The job is requeued once, "
+            "then failed. Env: THETADATA_JOB_TIMEOUT."
+        ),
+    )
+    plan_ahead: int = Field(
+        default=DEFAULT_PLAN_AHEAD,
+        description=(
+            "Sessions to keep planned while earlier sessions are still downloading. Env: THETADATA_PLAN_AHEAD."
+        ),
     )
     batch_size: int = Field(
         default=DEFAULT_BATCH_SIZE,
@@ -220,13 +291,13 @@ class Settings(BaseSettings):
             )
         return value
 
-    @field_validator("api_connect_timeout", "api_read_timeout")
+    @field_validator("api_connect_timeout", "api_read_timeout", "api_total_timeout", "job_timeout")
     @classmethod
     def timeout_is_positive(cls, value: float) -> float:
         """Reject a socket timeout that is not a positive finite number.
 
         Args:
-            value: Connect or read timeout in seconds.
+            value: Connect, read, total, or job timeout in seconds.
 
         Returns:
             The same value when it is finite and greater than zero.
@@ -274,6 +345,78 @@ class Settings(BaseSettings):
         """
         if value < 1:
             raise ValueError("batch_size must be >= 1")
+        return value
+
+    @field_validator("api_concurrency_max")
+    @classmethod
+    def concurrency_ceiling_is_bounded(cls, value: int) -> int:
+        """Keep the probe ceiling inside a finite range.
+
+        Args:
+            value: Configured adaptive-gate maximum.
+
+        Returns:
+            The same value when it is between 1 and 32.
+
+        Raises:
+            ValueError: The ceiling is below 1 or above 32.
+        """
+        if value < 1 or value > ABSOLUTE_CONCURRENCY_CEILING:
+            raise ValueError(f"api_concurrency_max must be between 1 and {ABSOLUTE_CONCURRENCY_CEILING}")
+        return value
+
+    @field_validator("api_concurrency_window", "plan_ahead")
+    @classmethod
+    def positive_count(cls, value: int) -> int:
+        """Reject a window or plan depth below 1.
+
+        Args:
+            value: Completed-request window, or sessions kept planned ahead.
+
+        Returns:
+            The same value when it is at least 1.
+
+        Raises:
+            ValueError: The count is below 1.
+        """
+        if value < 1:
+            raise ValueError("count must be >= 1")
+        return value
+
+    @field_validator("api_concurrency_latency_ratio")
+    @classmethod
+    def latency_ratio_is_usable(cls, value: float) -> float:
+        """Reject a latency slack that cannot compare two windows.
+
+        Args:
+            value: Maximum median-latency growth that still counts as stable.
+
+        Returns:
+            The same value when it is finite and at least 1.
+
+        Raises:
+            ValueError: The ratio is below 1, infinite, or NaN.
+        """
+        if not math.isfinite(value) or value < 1:
+            raise ValueError("api_concurrency_latency_ratio must be a finite number >= 1")
+        return value
+
+    @field_validator("api_concurrency_cooldown")
+    @classmethod
+    def cooldown_is_usable(cls, value: float) -> float:
+        """Reject a negative or non-finite probe cooldown.
+
+        Args:
+            value: Seconds to lock the ceiling after a backoff.
+
+        Returns:
+            The same value when it is finite and at least zero.
+
+        Raises:
+            ValueError: The cooldown is negative, infinite, or NaN.
+        """
+        if not math.isfinite(value) or value < 0:
+            raise ValueError("api_concurrency_cooldown must be a finite number of seconds >= 0")
         return value
 
     @field_validator("api_max_retries", "api_rate_limit_retries", "api_timeout_retries")
@@ -334,6 +477,8 @@ class Settings(BaseSettings):
             raise ValueError("api_backoff_cap must be >= api_backoff_base")
         if self.api_rate_limit_backoff_cap < self.api_rate_limit_backoff_base:
             raise ValueError("api_rate_limit_backoff_cap must be >= api_rate_limit_backoff_base")
+        if self.api_concurrency_max < self.api_rate_limit:
+            raise ValueError("api_concurrency_max must be >= api_rate_limit")
         return self
 
     @model_validator(mode="after")
@@ -353,6 +498,8 @@ class Settings(BaseSettings):
         if legacy_set and not read_set and legacy is not None:
             self.api_read_timeout = float(legacy)
         self.api_timeout = self.api_read_timeout
+        if self.api_total_timeout < self.api_read_timeout:
+            raise ValueError("api_total_timeout must be >= api_read_timeout")
         return self
 
     @property
@@ -360,7 +507,7 @@ class Settings(BaseSettings):
         """Return the worker process count.
 
         Returns:
-            ``worker_count`` when it is set, otherwise 4.
+            ``worker_count`` when it is set, otherwise 8.
         """
         if self.worker_count is not None:
             return self.worker_count

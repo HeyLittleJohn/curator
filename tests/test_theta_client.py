@@ -7,7 +7,7 @@ on 127.0.0.1 only.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -491,46 +491,97 @@ def test_standard_routes_stream_typed_rows() -> None:
     asyncio.run(_run())
 
 
-def test_first_row_yields_before_the_body_finishes() -> None:
-    """Parsing does not wait for the rest of a chain."""
+def test_body_is_buffered_before_the_first_row_is_parsed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The HTTP slot is free before the first parsed row is yielded.
+
+    The body is copied while the slot is held. Parsing starts only after that
+    copy finishes, so a second request can take the same slot during parse.
+    """
     finished = {"at": 0.0}
+    slot_free = {"yes": False}
 
     async def slow(request: web.Request) -> web.StreamResponse:
+        """Send two quote rows with a pause between them.
+
+        Args:
+            request: Incoming fake-terminal request.
+
+        Returns:
+            The streamed CSV response.
+        """
         response = web.StreamResponse(status=200, headers={"Content-Type": "text/csv"})
         await response.prepare(request)
         await response.write(
             b"symbol,expiration,strike,right,timestamp,bid,ask\n"
             b"SPXW,20240119,5000,CALL,2024-01-19T09:30:00.000,1.00,1.10\n"
         )
-        await asyncio.sleep(0.6)
+        await asyncio.sleep(0.05)
         await response.write(b"SPXW,20240119,5000,CALL,2024-01-19T09:31:00.000,1.20,1.30\n")
         await response.write_eof()
         finished["at"] = asyncio.get_running_loop().time()
         return response
 
     async def _run() -> float:
+        """Read the chain and try to take the only slot while the first row is parsed.
+
+        Returns:
+            Seconds from the end of the body to the first yielded row.
+        """
+        from curator.thetadata.client import http as http_mod
+        from curator.thetadata.limits import account_request_slot, request_slots
+
+        request_slots(1, ceiling=1)
+        real = http_mod.iter_response_records
+
+        async def _paused(lines: AsyncIterator[str], response_format: str) -> AsyncIterator[Mapping[str, object]]:
+            """Yield parsed rows, and take the HTTP slot around the first one.
+
+            Args:
+                lines: CSV lines from the spooled body.
+                response_format: ``csv`` or ``ndjson``.
+
+            Yields:
+                One parsed row.
+            """
+            async for record in real(lines, response_format):
+                async with account_request_slot(1):
+                    slot_free["yes"] = True
+                yield record
+
         runner, base_url = await _serve(slow)
+        monkeypatch.setattr(http_mod, "iter_response_records", _paused)
         try:
-            async with ThetaDataClient(_settings(base_url, api_timeout=5)) as client:
+            async with ThetaDataClient(_settings(base_url, api_timeout=5, api_rate_limit=1)) as client:
                 first_at: float | None = None
                 count = 0
-                async for _row in client.iter_quotes(
-                    "SPXW",
-                    date(2024, 1, 19),
-                    session_date=date(2024, 1, 19),
-                    interval="1m",
-                ):
-                    count += 1
-                    if first_at is None:
-                        first_at = asyncio.get_running_loop().time()
+
+                async def _read() -> None:
+                    """Drain the quote chain.
+
+                    Returns:
+                        None. ``count`` and ``first_at`` are updated for the caller.
+                    """
+                    nonlocal first_at, count
+                    async for _row in client.iter_quotes(
+                        "SPXW",
+                        date(2024, 1, 19),
+                        session_date=date(2024, 1, 19),
+                        interval="1m",
+                    ):
+                        count += 1
+                        if first_at is None:
+                            first_at = asyncio.get_running_loop().time()
+
+                await asyncio.wait_for(_read(), timeout=3)
         finally:
             await runner.cleanup()
         assert first_at is not None
         assert count == 2
-        return finished["at"] - first_at
+        assert slot_free["yes"] is True
+        return first_at - finished["at"]
 
     gap = asyncio.run(_run())
-    assert gap > 0.3
+    assert gap >= 0
 
 
 def test_machine_lock_is_reentrant_and_blocks_a_second_process(tmp_path: Path) -> None:

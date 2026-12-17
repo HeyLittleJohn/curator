@@ -7,13 +7,15 @@ older than the stale window return to ``pending`` on resume.
 
 Claiming is ``UPDATE ... WHERE status = 'pending' ... FOR UPDATE SKIP LOCKED
 RETURNING``, so two worker processes cannot take the same row. The default
-order is the newest session first: ``date DESC, expiration DESC, dataset
-DESC``. That is a backward scan of ``ix_progress_claim``. ``oldest`` is
-``date, expiration, dataset`` ascending. Within one session, newest takes the
-later expiration first and then the dataset name descending (``quotes``,
-``open_interest``, ``ohlc``, ``greeks_first_order``, ``eod``). Postgres does
-not keep that ``ORDER BY`` in ``RETURNING``, so the store sorts the claimed
-jobs by ``(trade_date, expiration, dataset)`` after the statement.
+order is the newest session first, and within a session the shorter bar
+first: ``date DESC, interval_s ASC NULLS LAST, expiration DESC, dataset
+DESC``. A 1-minute chain is claimed before a 15-minute chain, and a daily
+row (no interval) sorts last. ``oldest`` keeps that interval direction:
+``date ASC, interval_s ASC NULLS LAST, expiration ASC, dataset ASC``. It is
+not the reverse of newest. ``ix_progress_claim`` is still
+``(date, expiration, dataset)``; the sort of a few hundred pending rows is
+applied after ``RETURNING``. Postgres does not keep ``ORDER BY`` in
+``RETURNING``.
 ``unfinished_dates`` is one ``SELECT DISTINCT`` of sessions that still have a
 pending, running, or failed row. Requeue and touch each run as one
 ``UPDATE ... FROM (VALUES ...)`` per chunk of 1000 jobs, still guarded by the
@@ -448,16 +450,37 @@ def parse_claim_order(order: str) -> str:
     return chosen
 
 
-def _claimed_sort_key(job: PlanJob) -> tuple[date, date, str]:
-    """Return the claim order key.
+def claim_rank(
+    trade_date: date,
+    expiration: date,
+    dataset: str,
+    interval_s: int | None,
+    order: str,
+) -> tuple[object, ...]:
+    """Return a key that sorts in claim order when ordered ascending.
 
     Args:
-        job: Claimed job.
+        trade_date: Session date.
+        expiration: Expiration date.
+        dataset: Dataset name.
+        interval_s: Bar length in seconds, or ``None`` for a daily row.
+        order: ``newest`` or ``oldest``. Already validated.
 
     Returns:
-        ``(trade_date, expiration, dataset)``. Newest sorts this reversed.
+        A tuple. ``newest`` puts the later session first, then the shorter
+        bar, with a missing interval last, then the later expiration, then
+        the dataset name descending. ``oldest`` walks sessions forward and
+        does not reverse the interval direction.
     """
-    return (job.trade_date, job.expiration, job.dataset)
+    interval_rank: tuple[int, int] = (1, 0) if interval_s is None else (0, interval_s)
+    if order == ORDER_NEWEST:
+        return (
+            -trade_date.toordinal(),
+            interval_rank,
+            -expiration.toordinal(),
+            tuple(-ord(char) for char in dataset),
+        )
+    return (trade_date.toordinal(), interval_rank, expiration.toordinal(), dataset)
 
 
 def unfinished_dates_sql(datasets: Sequence[str]) -> str:
@@ -493,13 +516,14 @@ def _claim_order_sql(order: str) -> str:
         order: ``newest`` or ``oldest``. Already validated.
 
     Returns:
-        ``"date" DESC, expiration DESC, dataset DESC`` or the ascending
-        ``"date", expiration, dataset`` list. Newest is the reverse of
-        ``ix_progress_claim``, so Postgres can scan that index backward.
+        ``"date" DESC, interval_s ASC NULLS LAST, expiration DESC, dataset DESC``
+        or the oldest list. The interval direction does not flip, so oldest
+        is not a reverse of newest. ``ix_progress_claim`` does not include
+        ``interval_s``; the returned rows are sorted again in Python.
     """
     if order == ORDER_NEWEST:
-        return '"date" DESC, expiration DESC, dataset DESC'
-    return '"date", expiration, dataset'
+        return '"date" DESC, interval_s ASC NULLS LAST, expiration DESC, dataset DESC'
+    return '"date" ASC, interval_s ASC NULLS LAST, expiration ASC, dataset ASC'
 
 
 def _failure_text(status: str, error: str | None) -> str | None:
@@ -612,19 +636,6 @@ class _MemoryRow:
             A ``PlanJob`` with calendar DTE filled in.
         """
         return _job_from_row(self.dataset, self.trade_date, self.expiration, self.interval_s)
-
-
-def _claim_key(row: _MemoryRow) -> tuple[date, date, str]:
-    """Return the claim sort key.
-
-    Args:
-        row: Stored progress row.
-
-    Returns:
-        Session, expiration, then dataset. ``newest`` sorts this descending,
-        which matches ``ORDER BY date DESC, expiration DESC, dataset DESC``.
-    """
-    return (row.trade_date, row.expiration, row.dataset)
 
 
 def _memory_pending(
@@ -758,9 +769,10 @@ class MemoryProgressStore:
             order: ``newest`` (default) or ``oldest``.
 
         Returns:
-            The claimed jobs. ``newest`` is the latest session, then the later
-            expiration, then the dataset name descending. ``oldest`` is session,
-            expiration, then dataset ascending.
+            The claimed jobs. ``newest`` is the latest session, then the
+            shorter bar, then the later expiration, then the dataset name
+            descending. A daily row sorts after every intraday row that day.
+            ``oldest`` walks sessions forward and keeps the short bar first.
 
         Raises:
             ProgressError: ``limit`` is below 1, a dataset name is unknown, or
@@ -775,7 +787,9 @@ class MemoryProgressStore:
             pending = [
                 row for row in self._rows.values() if _memory_pending(row, start=start, end=end, datasets=allowed)
             ]
-            pending.sort(key=_claim_key, reverse=chosen == ORDER_NEWEST)
+            pending.sort(
+                key=lambda row: claim_rank(row.trade_date, row.expiration, row.dataset, row.interval_s, chosen)
+            )
             taken = pending[:limit]
             for row in taken:
                 row.status = RUNNING
@@ -1161,9 +1175,9 @@ class PostgresProgressStore:
             order: ``newest`` (default) or ``oldest``.
 
         Returns:
-            The claimed jobs, sorted by ``(trade_date, expiration, dataset)``.
-            ``newest`` reverses that key. ``RETURNING`` does not keep the
-            ``ORDER BY`` of the picked rows, so the sort is applied here.
+            The claimed jobs. ``newest`` is the latest session, then the shorter
+            bar. ``RETURNING`` does not keep the ``ORDER BY`` of the picked
+            rows, so the sort is applied here.
 
         Raises:
             ProgressError: ``limit`` is below 1, a dataset name is unknown, or
@@ -1181,7 +1195,7 @@ class PostgresProgressStore:
         statement = claim_sql(start=start, end=end, datasets=names, order=chosen)
         rows = self._connection.execute(text(statement), params).mappings().all()
         jobs = [_job_from_row(row["dataset"], row["trade_date"], row["expiration"], row["interval_s"]) for row in rows]
-        jobs.sort(key=_claimed_sort_key, reverse=chosen == ORDER_NEWEST)
+        jobs.sort(key=lambda job: claim_rank(job.trade_date, job.expiration, job.dataset, job.interval_s, chosen))
         return jobs
 
     def census(self, *, start: date, end: date, datasets: Sequence[str]) -> RangeCensus:
