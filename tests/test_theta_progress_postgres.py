@@ -153,15 +153,18 @@ def test_claim_order_is_newest_first_and_oldest_reverses_it() -> None:
             assert [job.trade_date for job in first] == [end, end]
             rest = store.claim(20)
             claimed = first + rest
-            keys = [(job.trade_date, job.expiration, job.dataset) for job in claimed]
+            keys = [(job.trade_date, job.expiration, job.dataset, job.interval_s) for job in claimed]
             assert len(keys) == 9
-            assert keys == sorted(keys, reverse=True)
+            assert keys[0] == (end, near, "quotes", 60)
+            assert keys[1] == (end, far, "quotes", 900)
+            assert keys[2] == (end, far, "eod", None)
             for job in claimed:
                 store.mark(job, PENDING, 0)
             oldest = store.claim(20, order=ORDER_OLDEST)
-            old_keys = [(job.trade_date, job.expiration, job.dataset) for job in oldest]
-            assert old_keys == sorted(old_keys)
-            assert old_keys == list(reversed(keys))
+            old_keys = [(job.trade_date, job.expiration, job.dataset, job.interval_s) for job in oldest]
+            assert old_keys[0] == (start, near, "quotes", 60)
+            assert old_keys[1][2:] == ("quotes", 900)
+            assert old_keys != list(reversed(keys))
     finally:
         _reset(engine)
         engine.dispose()

@@ -329,7 +329,7 @@ def test_timeout_settings_and_client_wiring(monkeypatch: pytest.MonkeyPatch) -> 
     assert connect == 4
     assert sock_connect == 4
     assert sock_read == 99
-    assert total is None
+    assert total == 300
 
 
 def test_read_timeout_backs_off_then_fails_with_reason_timeout(caplog: pytest.LogCaptureFixture) -> None:
@@ -1055,7 +1055,7 @@ def test_retry_after_is_not_clamped_to_the_short_backoff_and_is_shared(monkeypat
 
 
 def test_repeated_429_stops_the_run_before_later_sessions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Two consecutive history 429s abort the backfill and leave the next day unplanned."""
+    """Two consecutive history 429s abort the backfill before another day is downloaded."""
     for name, value in (
         ("THETADATA_API_MAX_RETRIES", "0"),
         ("THETADATA_API_RATE_LIMIT_RETRIES", "0"),
@@ -1128,8 +1128,10 @@ def test_repeated_429_stops_the_run_before_later_sessions(tmp_path: Path, monkey
     early = date(2024, 1, 2)
     middle = date(2024, 1, 3)
     late = date(2024, 1, 4)
-    assert store.census(start=early, end=early, datasets=["eod"]).failed == 0
-    assert store.census(start=early, end=early, datasets=["eod"]).pending == 0
+    early_census = store.census(start=early, end=early, datasets=["eod"])
+    assert early_census.failed == 0
+    assert early_census.running == 0
+    assert early_census.pending <= 1
     assert store.census(start=middle, end=late, datasets=["eod"]).failed == 2
     failed = PlanJob(
         dataset="eod",

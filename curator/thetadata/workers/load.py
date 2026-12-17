@@ -1,12 +1,11 @@
 """One plan job inside a worker process.
 
-The parent holds the machine lock and passes the shared request semaphore
-through the pool initializer. Each worker reuses one database engine and one
-ThetaData client across jobs. The terminal response is read on the event loop
-and Postgres writes run on a thread, so the account-wide request slot closes
-when the response ends rather than when the last batch commits. A no-data
-response is ``empty``. Any other failure is ``failed`` and the message is
-scrubbed of URLs.
+The parent holds the machine lock and passes the shared request gate through
+the pool initializer. Each worker reuses one database engine and one ThetaData
+client across jobs. The terminal body is copied while the request slot is
+held, then the slot is released before parsing and before the Postgres write.
+Writes run on a thread. A no-data response is ``empty``. Any other failure is
+``failed`` and the message is scrubbed of URLs.
 """
 
 from __future__ import annotations
@@ -14,8 +13,9 @@ from __future__ import annotations
 import asyncio
 import atexit
 import logging
+import time
 from collections.abc import AsyncIterator, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 
 from sqlalchemy.engine import Engine
@@ -30,12 +30,14 @@ from curator.thetadata.mapping import PendingFact
 from curator.thetadata.progress import DONE, EMPTY, FAILED
 from curator.thetadata.secrets import scrub_secrets
 from curator.thetadata.stream_job import RequestMeter, stream_fact_batches
+from curator.thetadata.timing import StageMeter, add_stage, stage_meter
 from curator.thetadata.upsert import open_engine, write_batch
 
 logger = logging.getLogger(__name__)
 
-# Batches kept ahead of Postgres. The reader blocks, and keeps the request
-# slot, only when the terminal is still sending and the writer is this far behind.
+# Batches kept ahead of Postgres. The reader blocks when the writer is this
+# far behind. The HTTP slot is already released, so that wait does not hold a
+# terminal request.
 _WRITE_AHEAD = 4
 _KIND_BATCH = "batch"
 _KIND_DONE = "done"
@@ -67,6 +69,11 @@ class JobOutcome:
             by the CLI except as a counted reason.
         reason: ``timeout``, ``http_<status>``, or an exception class name.
             ``None`` when the job did not fail.
+        http_wait_s: Seconds waiting for an account HTTP slot.
+        http_s: Seconds reading response bodies while a slot was held.
+        parse_s: Seconds parsing those bodies after the slot was released.
+        db_s: Seconds spent in the database writer.
+        idle_s: Seconds the reader waited because the writer was behind.
     """
 
     dataset: str
@@ -78,6 +85,11 @@ class JobOutcome:
     requests: int
     error: str | None = None
     reason: str | None = None
+    http_wait_s: float = 0.0
+    http_s: float = 0.0
+    parse_s: float = 0.0
+    db_s: float = 0.0
+    idle_s: float = 0.0
 
     def as_job(self) -> PlanJob:
         """Rebuild the plan job this outcome belongs to.
@@ -138,6 +150,52 @@ def _outcome(
         requests=requests,
         error=error,
         reason=reason,
+    )
+
+
+def _with_stages(outcome: JobOutcome, stages: StageMeter) -> JobOutcome:
+    """Copy stage seconds onto an outcome.
+
+    Args:
+        outcome: Result before timings are attached.
+        stages: Meter for this job.
+
+    Returns:
+        The same outcome with the five stage fields filled in.
+    """
+    return replace(
+        outcome,
+        http_wait_s=stages.http_wait_s,
+        http_s=stages.http_s,
+        parse_s=stages.parse_s,
+        db_s=stages.db_s,
+        idle_s=stages.idle_s,
+    )
+
+
+def _log_stages(job: PlanJob, stages: StageMeter) -> None:
+    """Log one line of stage timings for a finished job.
+
+    Args:
+        job: Job that just finished.
+        stages: Meter for this job.
+
+    Returns:
+        None. The line has no URL, DSN, or secret.
+    """
+    interval = "daily" if job.interval_s is None else str(job.interval_s)
+    logger.info(
+        "ThetaData stage timing dataset=%s date=%s expiration=%s interval_s=%s "
+        "http_wait_s=%.3f http_s=%.3f parse_s=%.3f db_s=%.3f idle_s=%.3f",
+        job.dataset,
+        job.trade_date.isoformat(),
+        job.expiration.isoformat(),
+        interval,
+        stages.http_wait_s,
+        stages.http_s,
+        stages.parse_s,
+        stages.db_s,
+        stages.idle_s,
     )
 
 
@@ -320,12 +378,13 @@ async def _read_batches(
     """Copy fact batches onto ``queue`` until the terminal response closes.
 
     The reader is its own task so a Postgres write on a thread cannot freeze
-    the event loop inside the request slot. The slot and the response close
-    when ``batches`` finishes, while the writer may still be draining the queue.
+    the event loop. The HTTP slot is released when the body has been copied,
+    which is before these batches are parsed. A full queue pauses the reader
+    and that wait is recorded as idle time.
 
     Args:
-        queue: Bounded queue. A full queue pauses the reader, which holds the
-            request slot only until the response ends.
+        queue: Bounded queue. A full queue pauses the reader. The request slot
+            is not held during that wait.
         batches: Fact batches from ``stream_fact_batches``.
 
     Returns:
@@ -334,11 +393,26 @@ async def _read_batches(
     """
     try:
         async for batch in batches:
-            await queue.put(_StreamItem(kind=_KIND_BATCH, batch=batch))
+            await _put_idle(queue, _StreamItem(kind=_KIND_BATCH, batch=batch))
     except Exception as exc:
-        await queue.put(_StreamItem(kind=_KIND_ERROR, error=exc))
+        await _put_idle(queue, _StreamItem(kind=_KIND_ERROR, error=exc))
         return
-    await queue.put(_StreamItem(kind=_KIND_DONE))
+    await _put_idle(queue, _StreamItem(kind=_KIND_DONE))
+
+
+async def _put_idle(queue: asyncio.Queue[_StreamItem], item: _StreamItem) -> None:
+    """Put one queue item and record how long the writer held the reader up.
+
+    Args:
+        queue: Bounded batch queue.
+        item: Batch, done, or error item.
+
+    Returns:
+        None.
+    """
+    started = time.perf_counter()
+    await queue.put(item)
+    add_stage("idle_s", time.perf_counter() - started)
 
 
 async def _write_batches(
@@ -369,8 +443,11 @@ async def _write_batches(
         if batch is None:
             return total, RuntimeError("ThetaData stream ended without a batch")
         try:
+            started = time.perf_counter()
             total += await asyncio.to_thread(persist, job, batch)
+            add_stage("db_s", time.perf_counter() - started)
         except Exception as exc:
+            add_stage("db_s", time.perf_counter() - started)
             return total, exc
 
 
@@ -400,9 +477,8 @@ async def load_one(
 ) -> JobOutcome:
     """Download one job and persist its batches.
 
-    The download keeps running while ``persist`` writes. The account-wide
-    request slot is held by the reader and released when the terminal
-    response ends, including when later batches are still being written.
+    The download copies the body, releases the account-wide request slot, then
+    parses while ``persist`` writes. The slot is not held during the write.
 
     Args:
         client: Open client. History calls use the shared request slot.
@@ -416,6 +492,8 @@ async def load_one(
         window that kept none.
     """
     meter = RequestMeter()
+    stages = StageMeter()
+    token = stage_meter.set(stages)
     queue: asyncio.Queue[_StreamItem] = asyncio.Queue(maxsize=_WRITE_AHEAD)
     reader = asyncio.create_task(
         _read_batches(queue, stream_fact_batches(client, job, strike_range, batch_size, meter))
@@ -426,12 +504,17 @@ async def load_one(
         total, error = await _write_batches(queue, job, persist)
     finally:
         await _stop_reader(reader)
+        stage_meter.reset(token)
     if isinstance(error, ThetaDataNoDataError):
-        return _outcome(job, EMPTY, 0, meter.count, None)
-    if error is not None:
-        return _fail(job, total, meter.count, error)
-    status = EMPTY if total == 0 else DONE
-    return _outcome(job, status, total, meter.count, None)
+        outcome = _outcome(job, EMPTY, 0, meter.count, None)
+    elif error is not None:
+        outcome = _fail(job, total, meter.count, error)
+    else:
+        status = EMPTY if total == 0 else DONE
+        outcome = _outcome(job, status, total, meter.count, None)
+    timed = _with_stages(outcome, stages)
+    _log_stages(job, stages)
+    return timed
 
 
 async def load_plan_job(

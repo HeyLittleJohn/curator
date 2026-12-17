@@ -198,25 +198,30 @@ def test_multi_day_plan_syncs_one_session_at_a_time() -> None:
     assert result.jobs == ()
 
 
-def test_default_workers_are_the_account_cap(monkeypatch: pytest.MonkeyPatch) -> None:
-    """``None`` means 4 even when the machine reports more CPUs."""
+def test_default_workers_are_above_the_account_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``None`` means 8 even when the machine reports more CPUs."""
     monkeypatch.setattr("os.cpu_count", lambda: 32)
-    assert DEFAULT_BACKFILL_WORKERS == 4
-    assert _worker_count(None) == 4
+    assert DEFAULT_BACKFILL_WORKERS == 8
+    assert _worker_count(None) == 8
     assert _worker_count(8) == 8
 
 
 def test_claim_default_is_newest_session() -> None:
-    """The first claim is the later session, then the later expiration."""
+    """The first claim is the later session and the 1-minute quotes job."""
     store = MemoryProgressStore()
     early = date(2024, 1, 2)
     late = date(2024, 1, 3)
     run_plan([date(2024, 1, 5), date(2024, 1, 19)], early, late, datasets=["eod", "quotes"], queue=store)
     first = store.claim(1)
     assert first[0].trade_date == late
-    assert first[0].expiration == date(2024, 1, 19)
+    assert first[0].dataset == "quotes"
+    assert first[0].expiration == date(2024, 1, 5)
+    assert first[0].interval_s == 60
     oldest = store.claim(1, order=ORDER_OLDEST)
     assert oldest[0].trade_date == early
+    assert oldest[0].dataset == "quotes"
+    assert oldest[0].expiration == date(2024, 1, 5)
+    assert oldest[0].interval_s == 60
 
 
 def test_failed_job_records_sanitized_error_and_success_clears_it() -> None:

@@ -175,13 +175,16 @@ def test_new_expiration_is_not_hidden_by_a_finished_bulk_row() -> None:
 
 
 def test_claim_order_stays_newest_first() -> None:
-    """The bulk key is the latest expiration, so it sorts with that expiration."""
+    """Newest session first, then the shorter bar. Bulk EOD keeps the latest expiration."""
     store = MemoryProgressStore()
     run_plan([NEAR, FAR], DAY, date(2022, 5, 17), datasets=["eod", "quotes"], queue=store, materialize=False)
     claimed = store.claim(20)
-    keys = [(job.trade_date, job.expiration, job.dataset) for job in claimed]
-    assert keys == sorted(keys, reverse=True)
-    assert keys[0] == (date(2022, 5, 17), FAR, "quotes")
+    keys = [(job.trade_date, job.expiration, job.dataset, job.interval_s) for job in claimed]
+    newest = date(2022, 5, 17)
+    assert keys[0] == (newest, NEAR, "quotes", 60)
+    assert keys[1] == (newest, FAR, "quotes", 900)
+    assert keys[2] == (newest, FAR, "eod", None)
+    assert [key[0] for key in keys[:3]] == [newest, newest, newest]
     eod = [job for job in claimed if job.dataset == "eod"]
     assert {job.expiration for job in eod} == {FAR}
     assert all(job.covered == (NEAR, FAR) for job in eod)

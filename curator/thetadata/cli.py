@@ -44,7 +44,7 @@ WorkerCountOption = Annotated[
         "--workers",
         "-w",
         envvar="THETADATA_WORKER_COUNT",
-        help="Worker processes. Default 4, the Options Standard concurrency cap.",
+        help="Worker processes. Default 8. HTTP stays on the shared account gate, which starts at 4.",
     ),
 ]
 DebugOption = Annotated[bool, typer.Option("--debug", help="Print the sanitized traceback on failure.")]
@@ -367,7 +367,7 @@ def _run_load(
         strike_range: Window width or ``all``.
         api_url: Theta Terminal base URL.
         database_url: Postgres URL. Not printed.
-        workers: Worker processes. ``None`` uses 4.
+        workers: Worker processes. ``None`` uses 8.
         order: ``newest`` or ``oldest``.
         near_dte: Inclusive DTE that keeps every listed expiration.
         weekly_dte: Inclusive DTE for non-third-Friday weeklies.
@@ -386,11 +386,13 @@ def _run_load(
     import asyncio
 
     from curator.thetadata.backfill import run_backfill
+    from curator.thetadata.config import Settings
     from curator.thetadata.progress import parse_claim_order
     from curator.thetadata.report import format_load_report
 
     start_day, end_day = _plan_dates(start, end)
     width = _strike_range_option(strike_range)
+    settings = Settings(_env_file=None, api_base_url=api_url, database_url=None, worker_count=workers)
     try:
         chosen = parse_claim_order(order)
         lock_env = os.environ.get("THETADATA_LOCK_PATH", "").strip()
@@ -412,6 +414,13 @@ def _run_load(
                 roll_in_dte=roll_in_dte,
                 batch_size=batch_size,
                 exact_counts=exact_counts,
+                plan_ahead=settings.plan_ahead,
+                job_timeout=settings.job_timeout,
+                concurrency=settings.api_rate_limit,
+                concurrency_ceiling=settings.api_concurrency_max,
+                concurrency_window=settings.api_concurrency_window,
+                concurrency_latency_ratio=settings.api_concurrency_latency_ratio,
+                concurrency_cooldown=settings.api_concurrency_cooldown,
             )
         )
     except Exception as exc:
@@ -465,8 +474,9 @@ def backfill(
 ) -> None:
     """Download SPXW jobs for a date range and print counts only.
 
-    Sessions are planned and drained one at a time, newest first unless
-    ``--order oldest`` is set.
+    Sessions stay newest first unless ``--order oldest`` is set. A couple of
+    sessions are planned ahead of the ones still downloading, and the shorter
+    bar is claimed first.
     """
     _run_load(
         start=start,

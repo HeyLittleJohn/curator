@@ -1,11 +1,12 @@
 """Async ThetaData v3 client for the Options Standard plan.
 
-History and list calls stream CSV or NDJSON. One spawn-context semaphore,
-shared with every aiomultiprocess worker, caps in-flight requests. HTTP 429
-and read timeouts use their own retry schedules. Other transient errors keep
-the short full-jitter backoff. The client releases the slot while it waits,
-and a 429 pushes a shared cooldown so other workers do not start a new
-request during that wait. ``option/list/strikes`` is cached on the client for
+History and list calls stream CSV or NDJSON. One spawn-context gate, shared
+with every aiomultiprocess worker, caps in-flight requests. The body is copied
+into a bounded spool while the slot is held, then the slot is released before
+the body is parsed. HTTP 429 and timeouts use their own retry schedules and
+also move that gate. The client releases the slot while it waits, and a 429
+pushes a shared cooldown so other workers do not start a new request during
+that wait. ``option/list/strikes`` is cached on the client for
 ``(symbol, expiration)``, including an empty chain.
 """
 
@@ -15,6 +16,8 @@ import asyncio
 import csv
 import json
 import logging
+import tempfile
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from datetime import date
 from decimal import Decimal, InvalidOperation
@@ -54,13 +57,15 @@ from curator.thetadata.client.rows import (
     StrikeRow,
 )
 from curator.thetadata.client.stream import iter_response_records, iter_text_lines
-from curator.thetadata.config import Settings
+from curator.thetadata.config import REQUEST_SPOOL_MAX_BYTES, Settings
 from curator.thetadata.limits import (
     account_request_slot,
     note_rate_limit,
     rate_limit_deadline,
     rate_limit_wait,
+    request_slots,
 )
+from curator.thetadata.timing import add_stage
 
 logger = logging.getLogger(__name__)
 
@@ -135,19 +140,19 @@ class ThetaDataClient:
     async def start(self) -> None:
         """Open the aiohttp session.
 
-        The connector limit matches the account cap for this process. The
-        cross-process cap is the shared semaphore, not the connector. Connect
-        and read use separate timeouts, and a streamed body has no total deadline.
+        The connector allows up to the probe ceiling. The cross-process cap is
+        the shared gate, not the connector. Connect, read, and the whole
+        attempt each have a timeout, so a body that trickles forever is cut off.
         """
         if self._session is not None:
             return
         timeout = aiohttp.ClientTimeout(
-            total=None,
+            total=self.settings.api_total_timeout,
             connect=self.settings.api_connect_timeout,
             sock_connect=self.settings.api_connect_timeout,
             sock_read=self.settings.api_read_timeout,
         )
-        connector = aiohttp.TCPConnector(limit=self.settings.api_rate_limit)
+        connector = aiohttp.TCPConnector(limit=max(self.settings.api_rate_limit, self.settings.api_concurrency_max))
         self._session = aiohttp.ClientSession(
             timeout=timeout,
             connector=connector,
@@ -580,21 +585,25 @@ class ThetaDataClient:
         """
         path = require_standard_endpoint(endpoint)
         query = _query(params, response_format)
-        async for record in self._open_rows(path, query, lambda response: _records(response, response_format)):
+        async for record in self._open_rows(
+            path,
+            query,
+            lambda spool: _records_from_spool(spool, response_format),
+        ):
             yield record
 
     async def _open_rows(
         self,
         path: str,
         query: Mapping[str, str],
-        read: Callable[[aiohttp.ClientResponse], AsyncIterator[Any]],
+        read: Callable[[tempfile.SpooledTemporaryFile[bytes]], AsyncIterator[Any]],
     ) -> AsyncIterator[Any]:
         """Open one Standard request and stream rows from a 200 body.
 
         Args:
             path: Normalized endpoint path.
             query: Validated query parameters.
-            read: Turns the response into rows. CSV history uses the slot parser.
+            read: Parses a spooled body. The request slot is already released.
 
         Yields:
             One row from ``read``.
@@ -610,29 +619,42 @@ class ThetaDataClient:
         for attempt in range(_attempt_budget(self.settings)):
             retry_after: float | None = None
             kind: str | None = None
+            spool: tempfile.SpooledTemporaryFile[bytes] | None = None
             try:
                 await self._await_rate_limit()
                 async with account_request_slot(self.settings.api_rate_limit):
+                    started = time.perf_counter()
                     async with self.session.get(self._url(path), params=query) as response:
                         if response.status != 200:
                             error = await _error_from_response(response, query, path)
+                            _note_http_status(response.status)
                             kind = _status_retry(response.status, attempt, self.settings, yielded=yielded)
                             if kind is None:
                                 raise error
                             retry_after = _retry_after(response)
                             logger.warning("ThetaData %s returned HTTP %s; retrying", path, response.status)
                         else:
-                            async for record in read(response):
-                                yielded = True
-                                yield record
-                            return
+                            spool = await _copy_body(response)
+                            _note_http_success(time.perf_counter() - started)
+                if spool is not None:
+                    async for record in read(spool):
+                        yielded = True
+                        yield record
+                    spool.close()
+                    spool = None
+                    return
             except ThetaDataClientError:
                 raise
             except (TimeoutError, aiohttp.ClientError) as exc:
+                _note_transport(exc)
                 kind = _transport_retry(exc, attempt, self.settings, yielded=yielded)
                 if kind is None:
                     raise _transport_failure(path, exc) from None
                 _warn_retry(path, exc)
+            finally:
+                if spool is not None:
+                    spool.close()
+                    spool = None
             await self._pause(attempt, retry_after, kind or "transient")
         raise ThetaDataTerminalUnreachableError(_terminal_message(path))
 
@@ -659,7 +681,7 @@ class ThetaDataClient:
         if response_format == "csv":
             path = require_standard_endpoint(endpoint)
             query = _query(params, response_format)
-            async for row in self._open_rows(path, query, lambda response: _parsed_history(response, model)):
+            async for row in self._open_rows(path, query, lambda spool: _parsed_history(spool, model)):
                 yield row
             return
         async for row in self._iter_models(endpoint, params, model, response_format):
@@ -687,10 +709,13 @@ class ThetaDataClient:
             ThetaDataRequestError: A row does not match ``model``.
         """
         async for record in self.iter_records(endpoint, params, response_format=response_format):
+            started = time.perf_counter()
             try:
-                yield model.model_validate(record)
+                row = model.model_validate(record)
             except ValidationError as exc:
                 raise ThetaDataRequestError(f"Could not parse a {model.__name__} row from {endpoint}.") from exc
+            add_stage("parse_s", time.perf_counter() - started)
+            yield row
 
     async def _read_full(self, endpoint: str, params: Mapping[str, str]) -> str:
         """Read a small non-history body, retrying transient failures.
@@ -711,9 +736,11 @@ class ThetaDataClient:
             try:
                 await self._await_rate_limit()
                 async with account_request_slot(self.settings.api_rate_limit):
+                    started = time.perf_counter()
                     async with self.session.get(self._url(endpoint), params=params) as response:
                         if response.status != 200:
                             error = await _error_from_response(response, params, endpoint)
+                            _note_http_status(response.status)
                             kind = _status_retry(response.status, attempt, self.settings, yielded=False)
                             if kind is None:
                                 raise error
@@ -721,10 +748,12 @@ class ThetaDataClient:
                             logger.warning("ThetaData %s returned HTTP %s; retrying", endpoint, response.status)
                         else:
                             raw = await response.content.read()
+                            _note_http_success(time.perf_counter() - started)
                             return raw.decode("utf-8")
             except ThetaDataClientError:
                 raise
             except (TimeoutError, aiohttp.ClientError) as exc:
+                _note_transport(exc)
                 kind = _transport_retry(exc, attempt, self.settings, yielded=False)
                 if kind is None:
                     raise _transport_failure(endpoint, exc) from None
@@ -1256,27 +1285,97 @@ def _terminal_message(endpoint: str) -> str:
     )
 
 
-async def _response_chunks(response: aiohttp.ClientResponse) -> AsyncIterator[bytes]:
-    """Yield body chunks without assembling them.
+def _note_http_success(seconds: float) -> None:
+    """Record one finished body on the shared gate and the stage meter.
 
     Args:
-        response: Open successful response.
+        seconds: Time from the request start through the last body byte.
 
-    Yields:
-        The next chunk.
+    Returns:
+        None.
     """
-    async for chunk in response.content.iter_chunked(65536):
-        yield bytes(chunk)
+    request_slots().observe_success(seconds)
+    add_stage("http_s", seconds)
 
 
-async def _records(
-    response: aiohttp.ClientResponse,
-    response_format: ResponseFormat,
-) -> AsyncIterator[Mapping[str, Any]]:
-    """Parse a successful body into row dictionaries.
+def _note_http_status(status: int) -> None:
+    """Move the shared gate when the terminal answers HTTP 429.
+
+    Args:
+        status: Response status. Other statuses leave the gate unchanged.
+
+    Returns:
+        None. The shared cooldown is recorded later, while the slot is free.
+    """
+    if status == 429:
+        request_slots().observe_rate_limit()
+
+
+def _note_transport(exc: BaseException) -> None:
+    """Move the shared gate when an attempt times out.
+
+    Args:
+        exc: Transport error. Only a timeout changes the gate.
+
+    Returns:
+        None.
+    """
+    if isinstance(exc, TimeoutError):
+        request_slots().observe_timeout()
+
+
+async def _copy_body(response: aiohttp.ClientResponse) -> tempfile.SpooledTemporaryFile[bytes]:
+    """Copy a successful body into a spool while the request slot is held.
 
     Args:
         response: Open 200 response.
+
+    Returns:
+        A spool rewound to the start. Bodies up to
+        ``REQUEST_SPOOL_MAX_BYTES`` stay in memory. Larger bodies spill to a
+        temporary file that the caller closes.
+
+    Raises:
+        Exception: The body could not be read. The spool is closed first.
+    """
+    spool = tempfile.SpooledTemporaryFile(max_size=REQUEST_SPOOL_MAX_BYTES, mode="w+b")
+    try:
+        async for chunk in response.content.iter_chunked(65536):
+            spool.write(chunk)
+    except BaseException:
+        spool.close()
+        raise
+    spool.seek(0)
+    return spool
+
+
+async def _spool_chunks(spool: tempfile.SpooledTemporaryFile[bytes]) -> AsyncIterator[bytes]:
+    """Yield a spooled body in pieces.
+
+    Args:
+        spool: Body positioned at the start.
+
+    Yields:
+        The next chunk. An empty read ends the stream.
+    """
+    while True:
+        chunk = spool.read(65536)
+        if not chunk:
+            break
+        yield chunk
+
+
+async def _records_from_spool(
+    spool: tempfile.SpooledTemporaryFile[bytes],
+    response_format: ResponseFormat,
+) -> AsyncIterator[dict[str, Any]]:
+    """Parse a spooled body into row dictionaries.
+
+    The request slot is already released. Time spent producing the next row
+    is recorded as ``parse_s``. Time the caller spends between rows is not.
+
+    Args:
+        spool: Body positioned at the start.
         response_format: ``csv`` or ``ndjson``.
 
     Yields:
@@ -1285,19 +1384,33 @@ async def _records(
     Raises:
         ThetaDataRequestError: A line cannot be parsed, or the format is not streamed.
     """
+    lines = iter_text_lines(_spool_chunks(spool))
+    records = iter_response_records(lines, response_format)
     try:
-        lines = iter_text_lines(_response_chunks(response))
-        async for record in iter_response_records(lines, response_format):
-            yield record
+        while True:
+            started = time.perf_counter()
+            try:
+                record = await records.__anext__()
+            except StopAsyncIteration:
+                add_stage("parse_s", time.perf_counter() - started)
+                break
+            add_stage("parse_s", time.perf_counter() - started)
+            yield dict(record)
     except (ValueError, UnicodeError, csv.Error) as exc:
         raise ThetaDataRequestError("ThetaData row could not be parsed.") from exc
 
 
-async def _parsed_history(response: aiohttp.ClientResponse, model: type[Any]) -> AsyncIterator[Any]:
-    """Parse a history CSV body into slot rows.
+async def _parsed_history(
+    spool: tempfile.SpooledTemporaryFile[bytes],
+    model: type[Any],
+) -> AsyncIterator[Any]:
+    """Parse a spooled history CSV into slot rows.
+
+    The request slot is already released. Time spent producing the next row
+    is recorded as ``parse_s``. Time the caller spends between rows is not.
 
     Args:
-        response: Open 200 response.
+        spool: Body positioned at the start.
         model: History model selecting the builder.
 
     Yields:
@@ -1306,8 +1419,16 @@ async def _parsed_history(response: aiohttp.ClientResponse, model: type[Any]) ->
     Raises:
         ThetaDataRequestError: A line cannot be parsed.
     """
+    rows = iter_parsed_history(iter_text_lines(_spool_chunks(spool)), model)
     try:
-        async for row in iter_parsed_history(iter_text_lines(_response_chunks(response)), model):
+        while True:
+            started = time.perf_counter()
+            try:
+                row = await rows.__anext__()
+            except StopAsyncIteration:
+                add_stage("parse_s", time.perf_counter() - started)
+                break
+            add_stage("parse_s", time.perf_counter() - started)
             yield row
     except (ValueError, UnicodeError, csv.Error, InvalidOperation) as exc:
         raise ThetaDataRequestError("ThetaData row could not be parsed.") from exc

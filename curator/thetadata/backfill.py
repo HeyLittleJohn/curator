@@ -4,45 +4,52 @@ A finished range is a no-op: no expiration list, no history requests, no new
 rows. Every NYSE session in the range must already have a row for each
 requested dataset. A later session that was never planned is still loaded when
 an earlier session is done. Otherwise the parent lists SPXW expirations once,
-then plans and drains one session at a time. Each session is limited to
-expirations ``option/list/contracts`` still listed that day, and the parent
-lists strikes once per expiration for the intraday window. The default walk
-is newest session first, so a full range from 2022-05-16 is not queued before
-the latest session downloads. ``oldest`` walks forward. Claiming is ``FOR
-UPDATE SKIP LOCKED`` ordered by session date, so a claim that spans dates
-cannot take an older session while a newer one is still pending. The parent
-keeps one job in flight per worker and claims the next as soon as a worker
-finishes, instead of waiting for every job in a claimed batch. Workers
-stream and upsert. The parent holds the machine lock for the whole run so a
-second backfill cannot open its own request semaphore. The default pool is 4
-processes, the same cap as the account-wide HTTP semaphore. End-of-run row
-counts come from ``theta.progress`` unless exact counts are requested. Quote
-partitions are created once before workers start. A streak of HTTP 429 or
-terminal-unreachable failures stops the run. Jobs already in flight are
-marked, and unclaimed jobs stay pending.
+then keeps a small buffer of sessions planned ahead of the ones still
+downloading. Each session is limited to expirations ``option/list/contracts``
+still listed that day, and the parent lists strikes for the intraday window
+concurrently. The default walk is newest session first, and within a session
+the shorter bar is claimed first. ``oldest`` walks forward and keeps that
+bar order. Claiming is ``FOR UPDATE SKIP LOCKED``, so a claim that spans
+dates cannot take an older session while a newer one is still pending. The
+parent keeps one job in flight per worker. Workers outnumber the HTTP cap so
+a slot can be reused while another worker parses or writes. The parent holds
+the machine lock for the whole run so a second backfill cannot open its own
+request gate. The default pool is 8 processes. The HTTP gate starts at 4.
+End-of-run row counts come from ``theta.progress`` unless exact counts are
+requested. Quote partitions are created once before workers start. A streak
+of HTTP 429 or terminal-unreachable failures stops the run. Jobs already in
+flight are marked, and unclaimed jobs stay pending. A job that exceeds its
+wall-clock limit is requeued once, then failed.
 """
 
 from __future__ import annotations
 
 import asyncio
+import logging
+import threading
 from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
-from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 
-from aiomultiprocess import Pool
 from sqlalchemy.engine import Engine
 
 from curator.thetadata.calendar import trading_sessions
-from curator.thetadata.circuit import FailureCircuit
-from curator.thetadata.client.failure import classify_failure
+from curator.thetadata.circuit import FailureCircuit, is_circuit_failure
+from curator.thetadata.client.failure import classify_failure, outcome_error
 from curator.thetadata.client.http import ThetaDataClient
 from curator.thetadata.config import (
     CIRCUIT_FAILURE_LIMIT,
     DEFAULT_BACKFILL_WORKERS,
     DEFAULT_BATCH_SIZE,
+    DEFAULT_CONCURRENCY_CEILING,
+    DEFAULT_CONCURRENCY_COOLDOWN,
+    DEFAULT_CONCURRENCY_LATENCY_RATIO,
+    DEFAULT_CONCURRENCY_WINDOW,
+    DEFAULT_JOB_TIMEOUT,
+    DEFAULT_PLAN_AHEAD,
     NEAR_EXPIRATION_DTE,
     ROLL_IN_EXPIRATION_DTE,
     STANDARD_EXPIRATION_DTE,
@@ -57,7 +64,7 @@ from curator.thetadata.exceptions import (
 )
 from curator.thetadata.identity import calendar_dte, normalize_symbol
 from curator.thetadata.jobs import DATASET_QUOTES, DATASETS_INTRADAY, SYMBOL_SPXW, PlanJob
-from curator.thetadata.limits import backfill_lock
+from curator.thetadata.limits import backfill_lock, request_slots
 from curator.thetadata.mapping import LoadError, PendingFact
 from curator.thetadata.planner import (
     load_spxw_expirations,
@@ -72,6 +79,7 @@ from curator.thetadata.progress import (
     FAILED,
     ORDER_NEWEST,
     ORDER_OLDEST,
+    PENDING,
     STALE_RUNNING_AFTER,
     MemoryProgressStore,
     ProgressQueue,
@@ -89,7 +97,9 @@ from curator.thetadata.report import (
 from curator.thetadata.upsert import ensure_quote_partitions, open_engine, write_batch
 from curator.thetadata.window import DEFAULT_STRIKE_RANGE
 from curator.thetadata.workers.load import JobOutcome, load_one, load_plan_job, safe_error
-from curator.thetadata.workers.pool import IdleFirst, theta_pool_kwargs
+from curator.thetadata.workers.pool import IdleFirst, ThetaPool, theta_pool_kwargs
+
+logger = logging.getLogger(__name__)
 
 ProcessBatch = Callable[[Sequence[PlanJob]], Awaitable[Sequence[JobOutcome]]]
 
@@ -221,8 +231,8 @@ def _worker_count(worker_count: int | None) -> int:
     """Return the pool size.
 
     Args:
-        worker_count: Caller override. ``None`` uses 4, matching the account
-            concurrency cap rather than the machine's CPU count.
+        worker_count: Caller override. ``None`` uses 8, above the account HTTP
+            cap, rather than the machine's CPU count.
 
     Returns:
         The number of worker processes.
@@ -372,8 +382,16 @@ async def _session_expirations(client: ThetaDataClient, day: date) -> frozenset[
     return frozenset(found)
 
 
-async def _prefetch_strikes(client: ThetaDataClient, expirations: Sequence[date], tally: _ParentRequests) -> None:
+async def _prefetch_strikes(
+    client: ThetaDataClient,
+    expirations: Sequence[date],
+    tally: _ParentRequests,
+) -> list[BaseException]:
     """List strikes once per expiration that this client has not cached.
+
+    Uncached expirations are requested together. Each call takes the shared
+    HTTP gate, so the account cap still applies. The tally is incremented
+    before the first await in each task.
 
     Args:
         client: Open parent client. Successful and empty results stay on it.
@@ -381,20 +399,39 @@ async def _prefetch_strikes(client: ThetaDataClient, expirations: Sequence[date]
         tally: Incremented once per list call, including a 472.
 
     Returns:
-        None.
+        Rate-limit and unreachable errors, one per expiration that failed that
+        way. An empty list means every list succeeded or had no strikes.
 
     Raises:
-        ThetaDataClientError: The terminal fails for a reason other than no data.
+        Exception: The terminal fails for a reason other than no data, a rate
+            limit, or an unreachable terminal.
     """
-    for expiration in expirations:
-        if client.cached_strikes(SYMBOL_SPXW, expiration) is not None:
-            continue
+    missing = [expiration for expiration in expirations if client.cached_strikes(SYMBOL_SPXW, expiration) is None]
+    if not missing:
+        return []
+
+    async def _one(expiration: date) -> BaseException | None:
+        """List one expiration and return a storm error.
+
+        Args:
+            expiration: Expiration whose strikes are not cached.
+
+        Returns:
+            The rate-limit or unreachable error, or ``None`` when the list
+            succeeded or the terminal had no strikes.
+        """
         tally.count += 1
         try:
             async for _row in client.list_strikes(SYMBOL_SPXW, expiration):
                 pass
         except ThetaDataNoDataError:
-            continue
+            return None
+        except (ThetaDataRateLimitError, ThetaDataTerminalUnreachableError) as exc:
+            return exc
+        return None
+
+    found = await asyncio.gather(*(_one(expiration) for expiration in missing))
+    return [exc for exc in found if exc is not None]
 
 
 def _with_strikes(job: PlanJob, client: ThetaDataClient, strike_range: int | None) -> PlanJob:
@@ -474,24 +511,24 @@ async def _prepare_session(
         circuit.fail(_listing_reason(exc))
         return None
     candidates = tuple(expiration for expiration in expirations if expiration in active)
-    try:
-        await _prefetch_strikes(
-            client,
-            _strike_expirations(
-                day,
-                candidates,
-                datasets=datasets,
-                max_dte=max_dte,
-                strike_range=strike_range,
-                near_dte=near_dte,
-                weekly_dte=weekly_dte,
-                standard_dte=standard_dte,
-                roll_in_dte=roll_in_dte,
-            ),
-            tally,
-        )
-    except (ThetaDataRateLimitError, ThetaDataTerminalUnreachableError) as exc:
+    failures = await _prefetch_strikes(
+        client,
+        _strike_expirations(
+            day,
+            candidates,
+            datasets=datasets,
+            max_dte=max_dte,
+            strike_range=strike_range,
+            near_dte=near_dte,
+            weekly_dte=weekly_dte,
+            standard_dte=standard_dte,
+            roll_in_dte=roll_in_dte,
+        ),
+        tally,
+    )
+    for exc in failures:
         circuit.fail(_listing_reason(exc))
+    if failures:
         return None
     return candidates
 
@@ -505,6 +542,7 @@ def _take_jobs(
     end: date,
     datasets: Sequence[str],
     order: str,
+    pipeline: _Ahead | None = None,
 ) -> list[PlanJob]:
     """Claim up to ``count`` jobs and commit that they are running.
 
@@ -517,12 +555,16 @@ def _take_jobs(
         end: Last session date, inclusive.
         datasets: Datasets to claim.
         order: ``newest`` or ``oldest``.
+        pipeline: Rolling plan buffer. When set, the claim holds its lock so
+            a session cannot be published between the read and the commit.
 
     Returns:
         The claimed jobs. Empty when nothing pending is left in the window.
     """
-    with _open_queue(database_url, queue, engine) as store:
-        return store.claim(count, start=start, end=end, datasets=datasets, order=order)
+    held = pipeline.lock if pipeline is not None else nullcontext()
+    with held:
+        with _open_queue(database_url, queue, engine) as store:
+            return store.claim(count, start=start, end=end, datasets=datasets, order=order)
 
 
 def _record_outcome(
@@ -546,27 +588,121 @@ def _record_outcome(
         store.mark(outcome.as_job(), outcome.status, outcome.row_count, error=outcome.error)
 
 
-async def _run_claimed(job: PlanJob, process: ProcessBatch) -> JobOutcome:
-    """Run one claimed job.
+@dataclass
+class _Ahead:
+    """Sessions planned ahead of the claim loop.
+
+    Args:
+        plan_ahead: How many sessions may have unfinished work at once.
+        planner_done: True once the planner has exited.
+        stop: True when the claim loop wants the planner to exit.
+        active: Sessions whose jobs have not all reached a terminal status.
+        remaining: Jobs still expected to finish in each active session.
+        generation: Increments when a session is published. A claim that
+            started before that publish is retried.
+        lock: Held across publishing a session and claiming its jobs.
+        claim_wake: Set when a session is ready to claim or the planner exits.
+        plan_wake: Set when a session finishes and another may be planned.
+    """
+
+    plan_ahead: int
+    planner_done: bool = False
+    stop: bool = False
+    active: int = 0
+    remaining: dict[date, int] = field(default_factory=dict)
+    generation: int = 0
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    claim_wake: asyncio.Event = field(default_factory=asyncio.Event)
+    plan_wake: asyncio.Event = field(default_factory=asyncio.Event)
+
+
+def _stuck_outcome(job: PlanJob, attempt: int, reason: str, message: str) -> JobOutcome:
+    """Requeue a stuck job once, then fail it.
+
+    Args:
+        job: Job the worker did not finish.
+        attempt: How many times this job has been handed out. The second
+            failure is terminal.
+        reason: Reason code stored on the final failure.
+        message: Short text stored with that reason. Not used on the requeue,
+            which clears ``theta.progress.error``.
+
+    Returns:
+        A pending outcome on the first failure, or a failed outcome on the second.
+    """
+    if attempt >= 2:
+        logger.error(
+            "ThetaData job failed root=%s date=%s dataset=%s expiration=%s reason=%s message=%s",
+            job.symbol,
+            job.trade_date.isoformat(),
+            job.dataset,
+            job.expiration.isoformat(),
+            reason,
+            message,
+        )
+        return JobOutcome(
+            dataset=job.dataset,
+            trade_date=job.trade_date,
+            expiration=job.expiration,
+            interval_s=job.interval_s,
+            status=FAILED,
+            row_count=0,
+            requests=0,
+            error=outcome_error(reason, message),
+            reason=reason,
+        )
+    logger.warning(
+        "ThetaData job requeued root=%s date=%s dataset=%s expiration=%s reason=%s",
+        job.symbol,
+        job.trade_date.isoformat(),
+        job.dataset,
+        job.expiration.isoformat(),
+        reason,
+    )
+    return JobOutcome(
+        dataset=job.dataset,
+        trade_date=job.trade_date,
+        expiration=job.expiration,
+        interval_s=job.interval_s,
+        status=PENDING,
+        row_count=0,
+        requests=0,
+        error=None,
+        reason=reason,
+    )
+
+
+async def _run_claimed(job: PlanJob, process: ProcessBatch, timeout: float, attempt: int) -> JobOutcome:
+    """Run one claimed job, or requeue it when it does not finish.
 
     The batch helper still accepts a sequence so existing callers can pass a
     list. The claim loop only ever puts one job in that list, so a finished
-    worker is not held behind the rest of a batch.
+    worker is not held behind the rest of a batch. Cancellation is not a
+    failure: the job stays ``running`` for the stale reset.
 
     Args:
         job: Job already marked running.
         process: Runs the one-job batch.
+        timeout: Seconds before the job is treated as stuck.
+        attempt: How many times this job has been handed out, including this one.
 
     Returns:
-        The worker outcome, or a failed outcome when the worker raises or
-        returns something other than one result.
+        The worker outcome, a pending requeue, or a failed outcome.
+
+    Raises:
+        asyncio.CancelledError: The parent is shutting down.
     """
     try:
-        finished = list(await process((job,)))
+        finished = list(await asyncio.wait_for(process((job,)), timeout))
+    except TimeoutError:
+        return _stuck_outcome(job, attempt, "timeout", "the job exceeded its wall-clock limit")
+    except asyncio.CancelledError:
+        raise
     except Exception as exc:
-        return _failed(job, safe_error(exc))
+        reason, message = classify_failure(exc)
+        return _stuck_outcome(job, attempt, reason, message or safe_error(exc))
     if len(finished) != 1:
-        return _failed(job, "worker returned no outcome")
+        return _stuck_outcome(job, attempt, "RuntimeError", "worker returned no outcome")
     return finished[0]
 
 
@@ -574,6 +710,8 @@ def _start_claimed(
     inflight: dict[asyncio.Task[JobOutcome], PlanJob],
     jobs: Sequence[PlanJob],
     process: ProcessBatch,
+    attempts: dict[tuple[str, date, date], int],
+    timeout: float,
 ) -> None:
     """Schedule one task per claimed job.
 
@@ -581,12 +719,17 @@ def _start_claimed(
         inflight: Tasks that have not been marked yet. Updated in place.
         jobs: Jobs already marked running.
         process: Runs one job.
+        attempts: Times each job key has been handed out. Updated in place.
+        timeout: Seconds before a job is treated as stuck.
 
     Returns:
         None.
     """
     for job in jobs:
-        inflight[asyncio.create_task(_run_claimed(job, process))] = job
+        key = job.key()
+        attempt = attempts.get(key, 0) + 1
+        attempts[key] = attempt
+        inflight[asyncio.create_task(_run_claimed(job, process, timeout, attempt))] = job
 
 
 async def _stop_claimed(inflight: dict[asyncio.Task[JobOutcome], PlanJob]) -> None:
@@ -623,14 +766,18 @@ async def _claim_loop(
     order: str,
     circuit: FailureCircuit | None = None,
     engine: Engine | None = None,
+    job_timeout: float = DEFAULT_JOB_TIMEOUT,
+    pipeline: _Ahead | None = None,
+    on_stop: Callable[[], None] | None = None,
 ) -> list[JobOutcome]:
     """Claim pending jobs and mark each outcome as soon as it finishes.
 
     Up to ``limit`` jobs run at once. When one finishes it is marked, then
     one more job is claimed. Workers do not wait for the slowest job in a
-    previously claimed group. Claiming stays in this process, under the
-    machine lock, so a second backfill cannot take rows or open its own
-    request cap.
+    previously claimed group. Claiming and marking run on a thread so the
+    event loop can keep scheduling downloads. A job that exceeds
+    ``job_timeout``, or whose worker raises, is put back to pending once and
+    then failed. Cancellation leaves the job ``running``.
 
     Args:
         database_url: Postgres URL when ``queue`` is not an in-memory store.
@@ -645,9 +792,13 @@ async def _claim_loop(
             at the default limit, which a single failure does not open.
         engine: Progress engine for this run. ``None`` opens a short-lived
             engine per claim and mark, which tests do when they pass a queue.
+        job_timeout: Seconds before a claimed job is treated as stuck.
+        pipeline: Rolling plan buffer. ``None`` claims whatever is already queued.
+        on_stop: Called once before in-flight tasks are cancelled, so a pool
+            can refuse replacement workers during shutdown.
 
     Returns:
-        Outcomes in the order they were marked.
+        Outcomes in the order they were marked, including a pending requeue.
 
     Raises:
         ThetaDataCircuitOpenError: Consecutive HTTP 429 or terminal-unreachable
@@ -657,36 +808,199 @@ async def _claim_loop(
     breaker = circuit if circuit is not None else FailureCircuit(CIRCUIT_FAILURE_LIMIT)
     outcomes: list[JobOutcome] = []
     inflight: dict[asyncio.Task[JobOutcome], PlanJob] = {}
+    attempts: dict[tuple[str, date, date], int] = {}
     opened: ThetaDataCircuitOpenError | None = None
     try:
-        _start_claimed(
-            inflight,
-            _take_jobs(database_url, queue, engine, limit, start, end, datasets, order),
-            process,
-        )
-        while inflight:
+        while True:
+            if _claim_stopped(pipeline, opened) and not inflight:
+                break
+            if not _claim_stopped(pipeline, opened):
+                free = limit - len(inflight)
+                ready = pipeline is None or _pipeline_active(pipeline) > 0 or pipeline.planner_done
+                if free > 0 and ready:
+                    seen = _pipeline_generation(pipeline)
+                    jobs = await asyncio.to_thread(
+                        _take_jobs,
+                        database_url,
+                        queue,
+                        engine,
+                        free,
+                        start,
+                        end,
+                        datasets,
+                        order,
+                        pipeline,
+                    )
+                    if jobs:
+                        _start_claimed(inflight, jobs, process, attempts, job_timeout)
+                    elif not inflight:
+                        if pipeline is not None and _pipeline_generation(pipeline) != seen:
+                            continue
+                        if pipeline is not None and _release_unclaimable(pipeline, seen):
+                            continue
+                        if not await _claim_ready(pipeline):
+                            if pipeline is not None and _pipeline_generation(pipeline) != seen:
+                                continue
+                            break
+                        continue
+            if not inflight:
+                if pipeline is not None and not pipeline.planner_done and not pipeline.stop:
+                    if not await _claim_ready(pipeline):
+                        break
+                    continue
+                break
             done, _pending = await asyncio.wait(tuple(inflight), return_when=asyncio.FIRST_COMPLETED)
             for task in done:
                 inflight.pop(task)
+                if task.cancelled():
+                    continue
+                task_error = task.exception()
+                if task_error is not None:
+                    continue
                 outcome = task.result()
-                _record_outcome(database_url, queue, engine, outcome)
+                await asyncio.to_thread(_record_outcome, database_url, queue, engine, outcome)
                 outcomes.append(outcome)
+                _release_session(pipeline, outcome)
                 opened = _note_circuit(breaker, outcome, opened)
-            if opened is not None:
-                continue
-            free = limit - len(inflight)
-            if free > 0:
-                _start_claimed(
-                    inflight,
-                    _take_jobs(database_url, queue, engine, free, start, end, datasets, order),
-                    process,
-                )
+                if opened is not None and pipeline is not None:
+                    pipeline.stop = True
+                    pipeline.plan_wake.set()
     finally:
+        if on_stop is not None:
+            on_stop()
         await _stop_claimed(inflight)
-        _mark_finished(inflight, database_url, queue, engine)
+        await asyncio.to_thread(_mark_finished, inflight, database_url, queue, engine)
     if opened is not None:
         raise opened
     return outcomes
+
+
+def _release_unclaimable(pipeline: _Ahead, seen: int) -> bool:
+    """Drop a session count that no longer matches pending rows.
+
+    A publish that lands after ``seen`` was captured is left in place. The
+    caller claims again. A count that is still ahead of an empty claim is
+    cleared so the planner can move on.
+
+    Args:
+        pipeline: Rolling plan buffer.
+        seen: Generation captured before the empty claim.
+
+    Returns:
+        True when the generation changed and the caller should claim again.
+    """
+    with pipeline.lock:
+        if pipeline.generation != seen:
+            return True
+        if pipeline.active <= 0:
+            return False
+        logger.warning(
+            "ThetaData claim found no pending jobs while %s sessions were still open",
+            pipeline.active,
+        )
+        pipeline.active = 0
+        pipeline.remaining.clear()
+    pipeline.plan_wake.set()
+    return False
+
+
+def _claim_stopped(pipeline: _Ahead | None, opened: ThetaDataCircuitOpenError | None) -> bool:
+    """Return whether the claim loop should take no further jobs.
+
+    Args:
+        pipeline: Rolling plan buffer. ``None`` is not stopped by the planner.
+        opened: Circuit error that already stopped claiming, or ``None``.
+
+    Returns:
+        True when a planner failure or an open circuit has stopped claiming.
+    """
+    if opened is not None:
+        return True
+    return pipeline is not None and pipeline.stop
+
+
+def _pipeline_generation(pipeline: _Ahead | None) -> int:
+    """Return the published-session counter.
+
+    Args:
+        pipeline: Rolling plan buffer. ``None`` has generation zero.
+
+    Returns:
+        The counter. It changes when a session is published.
+    """
+    if pipeline is None:
+        return 0
+    with pipeline.lock:
+        return pipeline.generation
+
+
+def _pipeline_active(pipeline: _Ahead) -> int:
+    """Return how many sessions still have unfinished jobs.
+
+    Args:
+        pipeline: Rolling plan buffer.
+
+    Returns:
+        The active-session count.
+    """
+    with pipeline.lock:
+        return pipeline.active
+
+
+async def _claim_ready(pipeline: _Ahead | None) -> bool:
+    """Wait until the planner has something to claim, or report that it is done.
+
+    Args:
+        pipeline: Rolling plan buffer. ``None`` means the queue is already full
+            and an empty claim is the end of the run.
+
+    Returns:
+        True when the caller should claim again. False when planning is finished
+        and nothing is pending.
+    """
+    if pipeline is None or pipeline.stop:
+        return False
+    if _pipeline_active(pipeline) > 0:
+        return True
+    if pipeline.planner_done:
+        return False
+    pipeline.claim_wake.clear()
+    if pipeline.stop:
+        return False
+    if _pipeline_active(pipeline) > 0:
+        return True
+    if pipeline.planner_done:
+        return False
+    await pipeline.claim_wake.wait()
+    if pipeline.stop:
+        return False
+    return _pipeline_active(pipeline) > 0 or not pipeline.planner_done
+
+
+def _release_session(pipeline: _Ahead | None, outcome: JobOutcome) -> None:
+    """Count one terminal outcome against the session that produced it.
+
+    Args:
+        pipeline: Rolling plan buffer. ``None`` does nothing.
+        outcome: Job that was just marked. A pending requeue does not finish
+            the session.
+
+    Returns:
+        None. The last terminal outcome lets the planner start another session.
+    """
+    if pipeline is None or outcome.status == PENDING:
+        return
+    with pipeline.lock:
+        left = pipeline.remaining.get(outcome.trade_date)
+        if left is None:
+            return
+        left -= 1
+        if left > 0:
+            pipeline.remaining[outcome.trade_date] = left
+            return
+        pipeline.remaining.pop(outcome.trade_date, None)
+        pipeline.active = max(0, pipeline.active - 1)
+    pipeline.plan_wake.set()
 
 
 def _note_circuit(
@@ -708,6 +1022,13 @@ def _note_circuit(
     """
     if opened is not None:
         return opened
+    if outcome.status == PENDING:
+        if is_circuit_failure(FAILED, outcome.reason, outcome.error):
+            try:
+                breaker.fail(outcome.reason or "terminal_unreachable")
+            except ThetaDataCircuitOpenError as exc:
+                return exc
+        return None
     try:
         breaker.observe(outcome.status, outcome.reason, outcome.error)
     except ThetaDataCircuitOpenError as exc:
@@ -765,8 +1086,11 @@ async def _drain_sessions(
     tally: _ParentRequests,
     circuit: FailureCircuit,
     engine: Engine | None,
+    plan_ahead: int = DEFAULT_PLAN_AHEAD,
+    job_timeout: float = DEFAULT_JOB_TIMEOUT,
+    on_stop: Callable[[], None] | None = None,
 ) -> list[JobOutcome]:
-    """Plan and drain one session before starting the next.
+    """Keep a few sessions planned while earlier sessions are still downloading.
 
     Args:
         client: Open parent client. Lists contracts and strikes for each session.
@@ -789,10 +1113,15 @@ async def _drain_sessions(
         tally: Parent list-call counter.
         circuit: Run-wide failure streak.
         engine: Progress engine for this run, or ``None`` when ``queue`` is set.
+        plan_ahead: Sessions to keep planned. The claim loop does not drain to
+            zero between them.
+        job_timeout: Seconds before a claimed job is requeued.
+        on_stop: Called before in-flight tasks are cancelled.
 
     Returns:
-        Outcomes in the order they were marked. With ``newest``, every job for
-        a later session is claimed and marked before an earlier session is planned.
+        Outcomes in the order they were marked. ``newest`` claims the later
+        session and the shorter bar first. Planning the next session overlaps
+        that work.
 
     Raises:
         ThetaDataCircuitOpenError: Repeated 429 or terminal-unreachable
@@ -804,7 +1133,6 @@ async def _drain_sessions(
     with _open_queue(database_url, queue, engine) as store:
         covered = store.covered_dates(start=effective_start, end=effective_end, datasets=datasets)
         unfinished = store.unfinished_dates(start=effective_start, end=effective_end, datasets=datasets)
-    outcomes: list[JobOutcome] = []
 
     async def _process(batch: Sequence[PlanJob]) -> Sequence[JobOutcome]:
         """Pass cached strikes into the claimed batch.
@@ -818,25 +1146,214 @@ async def _drain_sessions(
         bound = [_with_strikes(job, client, strike_range) for job in batch]
         return await process(bound)
 
-    for day in days:
-        if not _day_needs_work(day, datasets, covered, unfinished):
-            continue
-        candidates = await _prepare_session(
+    pipeline = _Ahead(plan_ahead=max(1, plan_ahead))
+    planner = asyncio.create_task(
+        _plan_ahead(
+            pipeline,
             client,
-            day,
-            expirations,
+            days=days,
+            expirations=expirations,
+            effective_end=effective_end,
+            database_url=database_url,
+            queue=queue,
             datasets=datasets,
             max_dte=max_dte,
-            strike_range=strike_range,
             near_dte=near_dte,
             weekly_dte=weekly_dte,
             standard_dte=standard_dte,
             roll_in_dte=roll_in_dte,
+            strike_range=strike_range,
             tally=tally,
             circuit=circuit,
+            engine=engine,
+            covered=covered,
+            unfinished=unfinished,
         )
-        if candidates is None:
-            continue
+    )
+    try:
+        outcomes = await _claim_loop(
+            database_url=database_url,
+            queue=queue,
+            start=effective_start,
+            end=effective_end,
+            datasets=datasets,
+            limit=limit,
+            process=_process,
+            order=order,
+            circuit=circuit,
+            engine=engine,
+            job_timeout=job_timeout,
+            pipeline=pipeline,
+            on_stop=on_stop,
+        )
+    finally:
+        pipeline.stop = True
+        pipeline.plan_wake.set()
+        planner.cancel()
+        gathered = await asyncio.gather(planner, return_exceptions=True)
+    planner_error = gathered[0]
+    if isinstance(planner_error, Exception) and not isinstance(planner_error, asyncio.CancelledError):
+        raise planner_error
+    return outcomes
+
+
+async def _plan_ahead(
+    pipeline: _Ahead,
+    client: ThetaDataClient,
+    *,
+    days: Sequence[date],
+    expirations: Sequence[date],
+    effective_end: date,
+    database_url: str | None,
+    queue: ProgressQueue | None,
+    datasets: Sequence[str],
+    max_dte: int | None,
+    near_dte: int,
+    weekly_dte: int,
+    standard_dte: int,
+    roll_in_dte: int,
+    strike_range: int | None,
+    tally: _ParentRequests,
+    circuit: FailureCircuit,
+    engine: Engine | None,
+    covered: Mapping[str, frozenset[date]],
+    unfinished: frozenset[date],
+) -> None:
+    """Plan sessions until the buffer is full, then wait for one to finish.
+
+    Args:
+        pipeline: Buffer shared with the claim loop.
+        client: Open parent client.
+        days: Sessions in claim order.
+        expirations: Listed SPXW expirations.
+        effective_end: Last session. Also the placeholder horizon.
+        database_url: Postgres URL, or ``None`` for an in-memory queue.
+        queue: Progress queue.
+        datasets: Datasets to load.
+        max_dte: Optional calendar DTE cap.
+        near_dte: VS3D near window.
+        weekly_dte: VS3D weekly window.
+        standard_dte: VS3D standard window.
+        roll_in_dte: VS3D roll-in window.
+        strike_range: Window width. ``None`` skips the strike list.
+        tally: Parent list-call counter.
+        circuit: Run-wide failure streak.
+        engine: Progress engine for this run.
+        covered: Sessions that already have a row for each dataset.
+        unfinished: Sessions with a pending, running, or failed row.
+
+    Returns:
+        None. ``pipeline.planner_done`` is set on the way out.
+
+    Raises:
+        ThetaDataCircuitOpenError: A listing storm opened the circuit.
+    """
+    try:
+        for day in days:
+            if pipeline.stop:
+                return
+            if not _day_needs_work(day, datasets, covered, unfinished):
+                continue
+            await _wait_for_plan_room(pipeline)
+            if pipeline.stop:
+                return
+            candidates = await _prepare_session(
+                client,
+                day,
+                expirations,
+                datasets=datasets,
+                max_dte=max_dte,
+                strike_range=strike_range,
+                near_dte=near_dte,
+                weekly_dte=weekly_dte,
+                standard_dte=standard_dte,
+                roll_in_dte=roll_in_dte,
+                tally=tally,
+                circuit=circuit,
+            )
+            if candidates is None:
+                continue
+            pending = await asyncio.to_thread(
+                _plan_one_day,
+                database_url,
+                queue,
+                engine,
+                candidates,
+                day,
+                effective_end,
+                datasets,
+                max_dte,
+                near_dte,
+                weekly_dte,
+                standard_dte,
+                roll_in_dte,
+                pipeline,
+            )
+            if pending > 0:
+                pipeline.claim_wake.set()
+    except Exception:
+        pipeline.stop = True
+        pipeline.plan_wake.set()
+        pipeline.claim_wake.set()
+        raise
+    finally:
+        pipeline.planner_done = True
+        pipeline.claim_wake.set()
+
+
+async def _wait_for_plan_room(pipeline: _Ahead) -> None:
+    """Block while the plan buffer is full.
+
+    Args:
+        pipeline: Buffer shared with the claim loop.
+
+    Returns:
+        None once there is room for another session, or the claim loop has stopped.
+    """
+    while pipeline.active >= pipeline.plan_ahead and not pipeline.stop:
+        pipeline.plan_wake.clear()
+        if pipeline.active < pipeline.plan_ahead or pipeline.stop:
+            return
+        await pipeline.plan_wake.wait()
+
+
+def _plan_one_day(
+    database_url: str | None,
+    queue: ProgressQueue | None,
+    engine: Engine | None,
+    candidates: Sequence[date],
+    day: date,
+    effective_end: date,
+    datasets: Sequence[str],
+    max_dte: int | None,
+    near_dte: int,
+    weekly_dte: int,
+    standard_dte: int,
+    roll_in_dte: int,
+    pipeline: _Ahead,
+) -> int:
+    """Insert one session's jobs and return how many are pending.
+
+    Args:
+        database_url: Postgres URL, or ``None`` for an in-memory queue.
+        queue: Progress queue.
+        engine: Progress engine for this run.
+        candidates: Expirations listed on ``day``.
+        day: Session to plan.
+        effective_end: Placeholder horizon.
+        datasets: Datasets to load.
+        max_dte: Optional calendar DTE cap.
+        near_dte: VS3D near window.
+        weekly_dte: VS3D weekly window.
+        standard_dte: VS3D standard window.
+        roll_in_dte: VS3D roll-in window.
+        pipeline: Buffer updated under its lock before the rows can be claimed.
+
+    Returns:
+        Pending jobs for ``day`` after the plan. Zero when the session was
+        already finished. A positive count is already recorded on ``pipeline``.
+    """
+    with pipeline.lock:
         with _open_queue(database_url, queue, engine) as store:
             run_plan(
                 candidates,
@@ -852,20 +1369,13 @@ async def _drain_sessions(
                 roll_in_dte=roll_in_dte,
                 materialize=False,
             )
-        finished = await _claim_loop(
-            database_url=database_url,
-            queue=queue,
-            start=day,
-            end=day,
-            datasets=datasets,
-            limit=limit,
-            process=_process,
-            order=order,
-            circuit=circuit,
-            engine=engine,
-        )
-        outcomes.extend(finished)
-    return outcomes
+            pending = len(store.pending_jobs(start=day, end=day, datasets=datasets))
+        if pending <= 0:
+            return 0
+        pipeline.remaining[day] = pending
+        pipeline.active += 1
+        pipeline.generation += 1
+        return pending
 
 
 async def _execute_pool(
@@ -890,12 +1400,20 @@ async def _execute_pool(
     tally: _ParentRequests,
     circuit: FailureCircuit,
     engine: Engine | None,
+    plan_ahead: int = DEFAULT_PLAN_AHEAD,
+    job_timeout: float = DEFAULT_JOB_TIMEOUT,
+    concurrency: int | None = None,
+    concurrency_ceiling: int | None = None,
+    concurrency_window: int = DEFAULT_CONCURRENCY_WINDOW,
+    concurrency_latency_ratio: float = DEFAULT_CONCURRENCY_LATENCY_RATIO,
+    concurrency_cooldown: float = DEFAULT_CONCURRENCY_COOLDOWN,
 ) -> list[JobOutcome]:
-    """Claim jobs into the aiomultiprocess pool, one session at a time.
+    """Claim jobs into the worker pool while later sessions are planned.
 
     Each worker runs one job. When it finishes, the parent marks that job and
-    claims another onto the worker that just became free. The account-wide
-    request semaphore is still the one installed by the pool.
+    claims another onto the worker that just became free. HTTP slots are the
+    shared gate, which is smaller than the worker count, so a slot returns to
+    the pool while another worker parses or writes.
 
     Args:
         client: Open parent client. Lists contracts and strikes. Workers do history.
@@ -914,10 +1432,19 @@ async def _execute_pool(
         strike_range: Strike window width.
         batch_size: Insert batch size.
         worker_count: Worker processes. Also the maximum number of jobs in flight.
+            This is not the HTTP cap.
         order: ``newest`` or ``oldest``.
         tally: Parent list-call counter.
         circuit: Run-wide failure streak.
         engine: Progress engine for this run.
+        plan_ahead: Sessions kept planned ahead of the claim loop.
+        job_timeout: Seconds before a claimed job is requeued.
+        concurrency: Starting HTTP cap. ``None`` uses 4.
+        concurrency_ceiling: Highest cap a probe may try. ``None`` uses 8 when
+            the gate is created here, and the existing gate's ceiling otherwise.
+        concurrency_window: Completions between gate decisions.
+        concurrency_latency_ratio: Latency slack for keeping a probe.
+        concurrency_cooldown: Seconds to wait after a backoff before the next probe.
 
     Returns:
         One outcome per claimed job.
@@ -925,7 +1452,16 @@ async def _execute_pool(
     Raises:
         ThetaDataCircuitOpenError: The failure streak stopped the run.
     """
-    async with Pool(**theta_pool_kwargs(worker_count, scheduler=IdleFirst())) as pool:
+    pool_kwargs = theta_pool_kwargs(
+        worker_count,
+        concurrency=concurrency,
+        ceiling=DEFAULT_CONCURRENCY_CEILING if concurrency_ceiling is None else concurrency_ceiling,
+        window=concurrency_window,
+        latency_ratio=concurrency_latency_ratio,
+        cooldown_s=concurrency_cooldown,
+        scheduler=IdleFirst(),
+    )
+    async with ThetaPool(**pool_kwargs) as pool:
 
         async def process(batch: Sequence[PlanJob]) -> list[JobOutcome]:
             """Run each claimed job on the pool.
@@ -969,6 +1505,9 @@ async def _execute_pool(
             tally=tally,
             circuit=circuit,
             engine=engine,
+            plan_ahead=plan_ahead,
+            job_timeout=job_timeout,
+            on_stop=pool.note_shutdown,
         )
 
 
@@ -993,6 +1532,8 @@ async def _execute_inline(
     tally: _ParentRequests,
     circuit: FailureCircuit,
     progress_engine: Engine | None,
+    plan_ahead: int = DEFAULT_PLAN_AHEAD,
+    job_timeout: float = DEFAULT_JOB_TIMEOUT,
 ) -> list[JobOutcome]:
     """Claim jobs and load them on the parent's event loop.
 
@@ -1017,6 +1558,8 @@ async def _execute_inline(
         circuit: Run-wide failure streak.
         progress_engine: Progress engine for this run. Separate from the
             upsert engine opened below.
+        plan_ahead: Sessions kept planned ahead of the claim loop.
+        job_timeout: Seconds before a claimed job is requeued.
 
     Returns:
         One outcome per claimed job.
@@ -1076,6 +1619,8 @@ async def _execute_inline(
             tally=tally,
             circuit=circuit,
             engine=progress_engine,
+            plan_ahead=plan_ahead,
+            job_timeout=job_timeout,
         )
     finally:
         if engine is not None:
@@ -1120,11 +1665,18 @@ async def run_backfill(
     roll_in_dte: int = ROLL_IN_EXPIRATION_DTE,
     failure_limit: int = CIRCUIT_FAILURE_LIMIT,
     exact_counts: bool = False,
+    plan_ahead: int = DEFAULT_PLAN_AHEAD,
+    job_timeout: float = DEFAULT_JOB_TIMEOUT,
+    concurrency: int | None = None,
+    concurrency_ceiling: int | None = None,
+    concurrency_window: int = DEFAULT_CONCURRENCY_WINDOW,
+    concurrency_latency_ratio: float = DEFAULT_CONCURRENCY_LATENCY_RATIO,
+    concurrency_cooldown: float = DEFAULT_CONCURRENCY_COOLDOWN,
 ) -> LoadReport:
     """Plan a range and load the jobs that are not already finished.
 
-    The default claims the newest unfinished session and finishes it before
-    planning the next older one. ``oldest`` walks forward from the start.
+    The default claims the newest unfinished session, and the shorter bar inside
+    it, while the next sessions are planned ahead. ``oldest`` walks forward.
     Resume skips sessions that are already done or empty. Each session is
     planned on its own, so a multi-year range does not build the full job
     list before the first download. Expirations that were not listed on that
@@ -1140,7 +1692,7 @@ async def run_backfill(
         max_dte: Optional extra calendar DTE cap after VS3D selection.
         strike_range: Strikes on each side of ATM. ``None`` is the full chain.
             The default is 125. Open interest and EOD ignore it.
-        worker_count: Worker processes. ``None`` uses 4.
+        worker_count: Worker processes. ``None`` uses 8.
         lock_path: Machine lock file. ``None`` uses ``/tmp/curator-theta.lock``.
         batch_size: Insert batch size.
         queue: Progress queue. ``None`` opens postgres, or a fresh memory queue
@@ -1158,6 +1710,16 @@ async def run_backfill(
             that stop the run. The default is 10.
         exact_counts: When true, the report counts fact-table rows. The default
             sums ``theta.progress`` and does not scan those tables.
+        plan_ahead: Sessions kept planned while earlier sessions download.
+        job_timeout: Seconds before a claimed job is requeued once, then failed.
+        concurrency: Starting HTTP cap. ``None`` uses 4. Values above 4 raise.
+        concurrency_ceiling: Highest cap a probe may try. ``None`` uses 8 for a
+            pooled run. The sustained cap stays at ``concurrency`` until a
+            window proves headroom.
+        concurrency_window: Completions between gate decisions.
+        concurrency_latency_ratio: A probe is kept only when median latency stays
+            within this factor of the previous window.
+        concurrency_cooldown: Seconds to wait after a backoff before the next probe.
 
     Returns:
         Counts and byte sizes. A second call after every session in the range
@@ -1175,6 +1737,10 @@ async def run_backfill(
     _validate(strike_range, batch_size, worker_count, use_pool, writer)
     if failure_limit < 1:
         raise LoadError("failure limit must be >= 1")
+    if plan_ahead < 1:
+        raise LoadError("plan ahead must be >= 1")
+    if job_timeout <= 0:
+        raise LoadError("job timeout must be > 0")
     if use_pool and not database_url:
         raise LoadError("database URL is required")
     effective_start, effective_end, sessions_loaded, sessions_full = session_span(start, end)
@@ -1203,6 +1769,13 @@ async def run_backfill(
             writer=writer,
             order=chosen,
             failure_limit=failure_limit,
+            plan_ahead=plan_ahead,
+            job_timeout=job_timeout,
+            concurrency=concurrency,
+            concurrency_ceiling=concurrency_ceiling,
+            concurrency_window=concurrency_window,
+            concurrency_latency_ratio=concurrency_latency_ratio,
+            concurrency_cooldown=concurrency_cooldown,
         )
     if database_url is None:
         stored_rows: dict[tuple[str, str], int] = {}
@@ -1251,6 +1824,13 @@ async def _load(
     writer: Callable[[PlanJob, Sequence[PendingFact]], int] | None,
     order: str,
     failure_limit: int,
+    plan_ahead: int,
+    job_timeout: float,
+    concurrency: int | None,
+    concurrency_ceiling: int | None,
+    concurrency_window: int,
+    concurrency_latency_ratio: float,
+    concurrency_cooldown: float,
 ) -> tuple[list[JobOutcome], int]:
     """Fetch expirations only when the range still has work.
 
@@ -1268,11 +1848,18 @@ async def _load(
         roll_in_dte: VS3D roll-in window.
         strike_range: Strike window width.
         batch_size: Insert batch size.
-        worker_count: Pool size. ``None`` uses 4.
+        worker_count: Pool size. ``None`` uses 8.
         use_pool: Use worker processes when true.
         writer: Optional in-process sink.
         order: ``newest`` or ``oldest``. Already validated.
         failure_limit: Consecutive storm failures that stop the run.
+        plan_ahead: Sessions kept planned ahead of the claim loop.
+        job_timeout: Seconds before a claimed job is requeued.
+        concurrency: Starting HTTP cap. ``None`` uses 4.
+        concurrency_ceiling: Probe ceiling. ``None`` uses 8 for a pooled run.
+        concurrency_window: Completions between gate decisions.
+        concurrency_latency_ratio: Latency slack for keeping a probe.
+        concurrency_cooldown: Seconds to wait after a backoff.
 
     Returns:
         Outcomes, and the parent list calls plus 1 when the expiration list
@@ -1297,6 +1884,14 @@ async def _load(
         circuit = FailureCircuit(failure_limit)
         if database_url is not None and DATASET_QUOTES in datasets:
             ensure_quote_partitions(database_url, effective_start, effective_end)
+        if use_pool:
+            request_slots(
+                concurrency,
+                ceiling=DEFAULT_CONCURRENCY_CEILING if concurrency_ceiling is None else concurrency_ceiling,
+                window=concurrency_window,
+                latency_ratio=concurrency_latency_ratio,
+                cooldown_s=concurrency_cooldown,
+            )
         async with ThetaDataClient(_client_settings(api_base_url)) as client:
             try:
                 expirations = await load_spxw_expirations(client)
@@ -1326,6 +1921,8 @@ async def _load(
                     tally=tally,
                     circuit=circuit,
                     progress_engine=progress_engine,
+                    plan_ahead=plan_ahead,
+                    job_timeout=job_timeout,
                 )
                 return outcomes, 1 + tally.count
             workers = _worker_count(worker_count)
@@ -1352,5 +1949,12 @@ async def _load(
                 tally=tally,
                 circuit=circuit,
                 engine=progress_engine,
+                plan_ahead=plan_ahead,
+                job_timeout=job_timeout,
+                concurrency=concurrency,
+                concurrency_ceiling=concurrency_ceiling,
+                concurrency_window=concurrency_window,
+                concurrency_latency_ratio=concurrency_latency_ratio,
+                concurrency_cooldown=concurrency_cooldown,
             )
             return outcomes, 1 + tally.count

@@ -235,8 +235,8 @@ async def _load_range(
     assert report.jobs_failed == 0, report.errors
 
 
-def test_newest_plans_and_drains_one_session_before_the_previous(tmp_path: Path) -> None:
-    """Session N is planned, requested, and marked before session N-1 is planned."""
+def test_newest_plans_the_next_session_while_the_current_one_downloads(tmp_path: Path) -> None:
+    """The next session is queued while the newest session is still downloading."""
     events: list[tuple[str, str]] = []
     store = _OrderStore(events)
 
@@ -255,6 +255,7 @@ def test_newest_plans_and_drains_one_session_before_the_previous(tmp_path: Path)
             return web.Response(text=_contracts_csv([EXPIRATION]), content_type="text/csv")
         if request.path.endswith("/option/history/eod"):
             events.append(("history", _history_day(request)))
+            await asyncio.sleep(0.05)
             return web.Response(text=_eod_csv(EXPIRATION), content_type="text/csv")
         return web.Response(status=404, text="NO_IMPL")
 
@@ -278,17 +279,23 @@ def test_newest_plans_and_drains_one_session_before_the_previous(tmp_path: Path)
 
     asyncio.run(_run())
     assert [day for name, day in events if name == "plan"] == ["2024-01-04", "2024-01-03", "2024-01-02"]
-    assert events == [
-        ("plan", "2024-01-04"),
-        ("history", "20240104"),
-        ("mark", "2024-01-04"),
-        ("plan", "2024-01-03"),
-        ("history", "20240103"),
-        ("mark", "2024-01-03"),
-        ("plan", "2024-01-02"),
-        ("history", "20240102"),
-        ("mark", "2024-01-02"),
-    ]
+    assert [day for name, day in events if name == "history"] == ["20240104", "20240103", "20240102"]
+    assert [day for name, day in events if name == "mark"] == ["2024-01-04", "2024-01-03", "2024-01-02"]
+
+    def _at(name: str, day: str) -> int:
+        """Return the first index of one recorded event.
+
+        Args:
+            name: ``plan``, ``history``, or ``mark``.
+            day: Session token stored for that event.
+
+        Returns:
+            The index in ``events``.
+        """
+        return next(index for index, item in enumerate(events) if item == (name, day))
+
+    assert _at("plan", "2024-01-03") < _at("mark", "2024-01-04")
+    assert _at("history", "20240104") < _at("mark", "2024-01-04")
 
 
 def test_oldest_walks_forward(tmp_path: Path) -> None:
