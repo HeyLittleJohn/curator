@@ -47,8 +47,9 @@ DEFAULT_BACKFILL_WORKERS: int = OPTIONS_STANDARD_CONCURRENCY
 CIRCUIT_FAILURE_LIMIT: int = 10
 
 # Rows copied into Postgres per insert. A one-minute quote job is hundreds of
-# thousands of rows, so 1000 rows per batch spends the run creating temp tables.
-DEFAULT_BATCH_SIZE: int = 10_000
+# thousands of rows. 50_000 keeps those jobs to a handful of temp-table copies
+# without holding a whole session of greeks in one statement.
+DEFAULT_BATCH_SIZE: int = 50_000
 
 
 class BackfillMode(str, Enum):
@@ -180,6 +181,32 @@ class Settings(BaseSettings):
     batch_size: int = Field(
         default=DEFAULT_BATCH_SIZE,
         description="Fact rows copied into Postgres per insert. Env: THETADATA_BATCH_SIZE.",
+    )
+    # Fifteen-minute expiration=* . Off until someone benchmarks a session.
+    # The terminal accepts the request at 1m and above. That does not show it
+    # returns inside the read timeout. Greeks also run Black-Scholes for every
+    # expiration in the request. One timeout would fail the whole far chain.
+    bulk_15m_quotes: bool = Field(
+        default=False,
+        description=(
+            "Request 15-minute quotes with expiration=* (one request per session). "
+            "1-minute quotes stay per expiration. Env: THETADATA_BULK_15M_QUOTES."
+        ),
+    )
+    bulk_15m_ohlc: bool = Field(
+        default=False,
+        description=(
+            "Request 15-minute OHLC with expiration=* (one request per session). "
+            "1-minute OHLC stays per expiration. Env: THETADATA_BULK_15M_OHLC."
+        ),
+    )
+    bulk_15m_greeks: bool = Field(
+        default=False,
+        description=(
+            "Request 15-minute first-order greeks with expiration=*. "
+            "The terminal computes Black-Scholes for every expiration in that request "
+            "and may hit the read timeout. Default off. Env: THETADATA_BULK_15M_GREEKS."
+        ),
     )
 
     # Backfill settings

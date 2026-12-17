@@ -1,0 +1,413 @@
+"""Bulk expiration=* planning and streaming. Synthetic rows only.
+
+Nothing here opens Postgres, VS3D, or Theta Terminal.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator
+from datetime import date, datetime
+from decimal import Decimal
+from typing import cast
+
+from curator.thetadata.client.history_parse import ParsedEod, ParsedQuote
+from curator.thetadata.client.http import ThetaDataClient
+from curator.thetadata.client.rows import OptionRight
+from curator.thetadata.config import Settings
+from curator.thetadata.jobs import DATASET_EOD, DATASET_QUOTES, PlanJob
+from curator.thetadata.mapping import PendingFact
+from curator.thetadata.planner import run_plan
+from curator.thetadata.progress import FAILED, MemoryProgressStore
+from curator.thetadata.stream_job import RequestMeter, stream_fact_batches
+
+DAY = date(2022, 5, 16)
+NEAR = date(2022, 5, 20)
+ALSO_NEAR = date(2022, 5, 18)
+FAR = date(2022, 6, 17)
+LATER = date(2022, 7, 15)
+
+
+def test_bulk_switches_default_off() -> None:
+    """Fifteen-minute quotes, OHLC, and greeks stay per expiration unless configured."""
+    assert Settings.model_fields["bulk_15m_quotes"].default is False
+    assert Settings.model_fields["bulk_15m_ohlc"].default is False
+    assert Settings.model_fields["bulk_15m_greeks"].default is False
+    result = run_plan([FAR, LATER], DAY, DAY, datasets=["quotes", "ohlc", "greeks_first_order"])
+    assert len(result.jobs) == 6
+    assert all(job.covered is None for job in result.jobs)
+    assert result.counts.expirations == 2
+
+
+def test_eod_and_open_interest_share_one_request() -> None:
+    """Daily datasets coalesce. One expiration, and one-minute quotes, do not."""
+    single = run_plan([NEAR], DAY, DAY, datasets=["eod"])
+    assert len(single.jobs) == 1
+    assert single.jobs[0].covered is None
+
+    both = run_plan([NEAR, FAR], DAY, DAY, datasets=["eod", "open_interest", "quotes"])
+    eod = [job for job in both.jobs if job.dataset == "eod"]
+    interest = [job for job in both.jobs if job.dataset == "open_interest"]
+    quotes = [job for job in both.jobs if job.dataset == "quotes"]
+    assert len(eod) == 1
+    assert eod[0].expiration == FAR
+    assert eod[0].covered == (NEAR, FAR)
+    assert len(interest) == 1
+    assert interest[0].covered == (NEAR, FAR)
+    assert {job.expiration for job in quotes} == {NEAR, FAR}
+    assert all(job.covered is None for job in quotes)
+    assert both.counts.expirations == 2
+
+
+def test_fifteen_minute_bulk_is_per_dataset_and_skips_one_minute() -> None:
+    """A 900-second switch does not pull the 60-second chain into expiration=*."""
+    near = run_plan(
+        [ALSO_NEAR, NEAR],
+        DAY,
+        DAY,
+        datasets=["quotes"],
+        bulk_15m={"quotes": True, "ohlc": False, "greeks_first_order": False},
+    )
+    assert len(near.jobs) == 2
+    assert all(job.covered is None and job.interval_s == 60 for job in near.jobs)
+
+    far = run_plan(
+        [FAR, LATER],
+        DAY,
+        DAY,
+        datasets=["quotes", "ohlc", "greeks_first_order"],
+        bulk_15m={"quotes": True, "ohlc": False, "greeks_first_order": False},
+    )
+    quotes = [job for job in far.jobs if job.dataset == "quotes"]
+    others = [job for job in far.jobs if job.dataset != "quotes"]
+    assert len(quotes) == 1
+    assert quotes[0].expiration == LATER
+    assert quotes[0].covered == (FAR, LATER)
+    assert quotes[0].interval_s == 900
+    assert len(others) == 4
+    assert all(job.covered is None for job in others)
+
+
+def test_finished_per_expiration_rows_are_not_redone() -> None:
+    """A queue that already finished each expiration stays that way."""
+    store = MemoryProgressStore()
+    jobs = (
+        PlanJob(dataset=DATASET_EOD, trade_date=DAY, expiration=NEAR, interval_s=None, calendar_dte=4),
+        PlanJob(dataset=DATASET_EOD, trade_date=DAY, expiration=FAR, interval_s=None, calendar_dte=32),
+    )
+    store.sync(jobs)
+    for job in jobs:
+        store.mark(job, "done", 3)
+    result = run_plan([NEAR, FAR], DAY, DAY, datasets=["eod"], queue=store)
+    assert result.jobs == ()
+    assert result.counts.skipped_done == 2
+    stored = store.stored_jobs(start=DAY, end=DAY, datasets=["eod"])
+    assert {(row.expiration, row.status, row.covered) for row in stored} == {
+        (NEAR, "done", None),
+        (FAR, "done", None),
+    }
+
+
+def test_partial_progress_keeps_the_unfinished_expiration() -> None:
+    """A done expiration is not requested again when its neighbor is still pending."""
+    store = MemoryProgressStore()
+    done = PlanJob(dataset=DATASET_EOD, trade_date=DAY, expiration=NEAR, interval_s=None, calendar_dte=4)
+    pending = PlanJob(dataset=DATASET_EOD, trade_date=DAY, expiration=FAR, interval_s=None, calendar_dte=32)
+    store.sync((done, pending))
+    store.mark(done, "done", 2)
+    result = run_plan([NEAR, FAR], DAY, DAY, datasets=["eod"], queue=store)
+    assert [(job.expiration, job.covered) for job in result.jobs] == [(FAR, None)]
+    assert result.counts.skipped_done == 1
+    stored = store.stored_jobs(start=DAY, end=DAY, datasets=["eod"])
+    assert {(row.expiration, row.status) for row in stored} == {(NEAR, "done"), (FAR, "pending")}
+
+
+def test_open_per_expiration_rows_become_one_bulk_row() -> None:
+    """Pending and failed rows are replaced, and the failure text moves to the lead key."""
+    store = MemoryProgressStore()
+    near = PlanJob(dataset=DATASET_EOD, trade_date=DAY, expiration=NEAR, interval_s=None, calendar_dte=4)
+    far = PlanJob(dataset=DATASET_EOD, trade_date=DAY, expiration=FAR, interval_s=None, calendar_dte=32)
+    store.sync((near, far))
+    store.mark(near, FAILED, 0, error="read timeout")
+    result = run_plan([NEAR, FAR], DAY, DAY, datasets=["eod"], queue=store)
+    assert len(result.jobs) == 1
+    bulk = result.jobs[0]
+    assert bulk.expiration == FAR
+    assert bulk.covered == (NEAR, FAR)
+    stored = store.stored_jobs(start=DAY, end=DAY, datasets=["eod"])
+    assert len(stored) == 1
+    assert stored[0].expiration == FAR
+    assert stored[0].covered == (NEAR, FAR)
+    assert stored[0].status == "pending"
+    assert store.failure_text(bulk) is None
+
+
+def test_failed_bulk_row_keeps_coverage_when_requeued() -> None:
+    """Requeue clears the error and leaves the covered expirations in place."""
+    store = MemoryProgressStore()
+    first = run_plan([NEAR, FAR], DAY, DAY, datasets=["eod"], queue=store)
+    bulk = first.jobs[0]
+    store.mark(bulk, FAILED, 0, error="read timeout")
+    assert store.failure_text(bulk) == "read timeout"
+    second = run_plan([NEAR, FAR], DAY, DAY, datasets=["eod"], queue=store)
+    assert second.counts.requeued_failed == 1
+    assert second.jobs[0].covered == (NEAR, FAR)
+    assert store.failure_text(second.jobs[0]) is None
+    stored = store.stored_jobs(start=DAY, end=DAY, datasets=["eod"])
+    assert len(stored) == 1
+    assert stored[0].covered == (NEAR, FAR)
+
+
+def test_new_expiration_is_not_hidden_by_a_finished_bulk_row() -> None:
+    """An expiration that was not in the finished request gets its own job."""
+    store = MemoryProgressStore()
+    first = run_plan([NEAR, FAR], DAY, DAY, datasets=["eod"], queue=store)
+    store.mark(first.jobs[0], "done", 4)
+    second = run_plan([NEAR, FAR, LATER], DAY, DAY, datasets=["eod"], queue=store)
+    assert [(job.expiration, job.covered) for job in second.jobs] == [(LATER, None)]
+    assert second.counts.skipped_done == 1
+    stored = store.stored_jobs(start=DAY, end=DAY, datasets=["eod"])
+    assert {(row.expiration, row.status, row.covered) for row in stored} == {
+        (FAR, "done", (NEAR, FAR)),
+        (LATER, "pending", None),
+    }
+
+
+def test_claim_order_stays_newest_first() -> None:
+    """The bulk key is the latest expiration, so it sorts with that expiration."""
+    store = MemoryProgressStore()
+    run_plan([NEAR, FAR], DAY, date(2022, 5, 17), datasets=["eod", "quotes"], queue=store, materialize=False)
+    claimed = store.claim(20)
+    keys = [(job.trade_date, job.expiration, job.dataset) for job in claimed]
+    assert keys == sorted(keys, reverse=True)
+    assert keys[0] == (date(2022, 5, 17), FAR, "quotes")
+    eod = [job for job in claimed if job.dataset == "eod"]
+    assert {job.expiration for job in eod} == {FAR}
+    assert all(job.covered == (NEAR, FAR) for job in eod)
+
+
+class _Strike:
+    """One listed strike from the fake terminal."""
+
+    def __init__(self, strike: Decimal) -> None:
+        """Store the strike.
+
+        Args:
+            strike: Listed strike.
+        """
+        self.strike = strike
+
+
+class _Chain:
+    """Fake client that lists two chains and streams a mixed quote body."""
+
+    def __init__(self, rows: list[ParsedQuote]) -> None:
+        """Store the history rows.
+
+        Args:
+            rows: Rows the history call yields, including one outside the window.
+        """
+        self.rows = rows
+        self.events: list[tuple[str, date | str]] = []
+
+    def cached_strikes(self, symbol: str, expiration: date) -> None:
+        """Report that nothing is cached.
+
+        Args:
+            symbol: Underlying. Unused.
+            expiration: Expiration. Unused.
+
+        Returns:
+            None.
+        """
+        del symbol, expiration
+        return None
+
+    async def list_strikes(self, symbol: str, expiration: date) -> AsyncIterator[_Strike]:
+        """Yield the chain for one expiration.
+
+        Args:
+            symbol: Underlying. Unused.
+            expiration: Expiration being listed.
+
+        Yields:
+            The strikes that expiration is allowed to keep.
+        """
+        del symbol
+        self.events.append(("list", expiration))
+        strikes = {NEAR: (Decimal("100"),), FAR: (Decimal("200"),)}
+        for strike in strikes[expiration]:
+            yield _Strike(strike)
+
+    def iter_quotes(
+        self,
+        symbol: str,
+        expiration: date | str,
+        *,
+        session_date: date | None = None,
+        start_date: date | None = None,
+        end_date: date | None = None,
+        strike: Decimal | None = None,
+        right: str | None = None,
+        interval: str = "15m",
+        response_format: str = "csv",
+    ) -> AsyncIterator[ParsedQuote]:
+        """Record the history expiration and yield the prepared rows.
+
+        Args:
+            symbol: Underlying. Unused.
+            expiration: Query expiration. A bulk job passes ``*``.
+            session_date: Session. Unused.
+            start_date: Range start. Unused.
+            end_date: Range end. Unused.
+            strike: Strike filter. Unused.
+            right: Right filter. Unused.
+            interval: Bar size. Unused.
+            response_format: Body format. Unused.
+
+        Returns:
+            An async iterator of the prepared rows.
+        """
+        del symbol, session_date, start_date, end_date, strike, right, interval, response_format
+        self.events.append(("history", expiration))
+
+        async def _rows() -> AsyncIterator[ParsedQuote]:
+            for row in self.rows:
+                yield row
+
+        return _rows()
+
+
+def _quote(expiration: date, strike: str, right: OptionRight, stamp: str, bid: str) -> ParsedQuote:
+    """Build one synthetic quote.
+
+    Args:
+        expiration: Contract expiration.
+        strike: Strike text.
+        right: Call or put.
+        stamp: Naive timestamp.
+        bid: Bid text. The ask is one tenth higher.
+
+    Returns:
+        The slot row.
+    """
+    price = Decimal(bid)
+    return ParsedQuote(
+        symbol="SPXW",
+        expiration=expiration,
+        strike=Decimal(strike),
+        right=right,
+        timestamp=datetime.fromisoformat(stamp),
+        bid=price,
+        ask=price + Decimal("0.10"),
+    )
+
+
+def test_bulk_quote_windows_each_expiration_and_filters_the_rest() -> None:
+    """expiration=* is listed per expiration before the history call, then filtered."""
+    outside = date(2022, 8, 19)
+    rows = [
+        _quote(NEAR, "100", OptionRight.CALL, "2022-05-16T09:30:00", "1.00"),
+        _quote(NEAR, "100", OptionRight.PUT, "2022-05-16T09:30:00", "1.20"),
+        _quote(FAR, "200", OptionRight.CALL, "2022-05-16T09:30:00", "2.00"),
+        _quote(FAR, "200", OptionRight.PUT, "2022-05-16T09:30:00", "2.20"),
+        _quote(FAR, "100", OptionRight.CALL, "2022-05-16T09:45:00", "9.00"),
+        _quote(outside, "200", OptionRight.CALL, "2022-05-16T09:45:00", "8.00"),
+        _quote(NEAR, "100", OptionRight.CALL, "2022-05-16T09:45:00", "1.50"),
+    ]
+    client = _Chain(rows)
+    job = PlanJob(
+        dataset=DATASET_QUOTES,
+        trade_date=DAY,
+        expiration=FAR,
+        interval_s=900,
+        calendar_dte=32,
+        covered=(NEAR, FAR),
+    )
+
+    async def _run() -> list[PendingFact]:
+        found: list[PendingFact] = []
+        async for batch in stream_fact_batches(cast(ThetaDataClient, client), job, 0, 50, RequestMeter()):
+            found.extend(batch)
+        return found
+
+    facts = asyncio.run(_run())
+    assert client.events == [("list", NEAR), ("list", FAR), ("history", "*")]
+    kept = {(fact.contract.expiration, fact.contract.strike) for fact in facts}
+    assert kept == {(NEAR, Decimal("100")), (FAR, Decimal("200"))}
+
+
+class _Eod:
+    """Fake client that returns two EOD rows for the same contract."""
+
+    def __init__(self) -> None:
+        """Start with no recorded expiration."""
+        self.expiration: date | str | None = None
+
+    def iter_eod(
+        self,
+        symbol: str,
+        expiration: date | str,
+        *,
+        start_date: date,
+        end_date: date,
+        strike: Decimal | None = None,
+        right: str | None = None,
+        response_format: str = "csv",
+    ) -> AsyncIterator[ParsedEod]:
+        """Yield two closes for one contract.
+
+        Args:
+            symbol: Underlying. Unused.
+            expiration: Query expiration.
+            start_date: Range start. Unused.
+            end_date: Range end. Unused.
+            strike: Strike filter. Unused.
+            right: Right filter. Unused.
+            response_format: Body format. Unused.
+
+        Returns:
+            An async iterator of two rows.
+        """
+        del symbol, start_date, end_date, strike, right, response_format
+        self.expiration = expiration
+
+        async def _rows() -> AsyncIterator[ParsedEod]:
+            for close in ("1.5", "1.7"):
+                yield ParsedEod(
+                    symbol="SPXW",
+                    expiration=FAR,
+                    strike=Decimal("5000"),
+                    right=OptionRight.CALL,
+                    open=Decimal("1"),
+                    high=Decimal("2"),
+                    low=Decimal("0.5"),
+                    close=Decimal(close),
+                    volume=4,
+                )
+
+        return _rows()
+
+
+def test_stream_keeps_duplicate_rows_for_the_batch_to_collapse() -> None:
+    """The job no longer drops a repeated conflict key before the batch is written."""
+    client = _Eod()
+    job = PlanJob(
+        dataset=DATASET_EOD,
+        trade_date=DAY,
+        expiration=FAR,
+        interval_s=None,
+        calendar_dte=32,
+        covered=(NEAR, FAR),
+    )
+
+    async def _run() -> list[PendingFact]:
+        found: list[PendingFact] = []
+        async for batch in stream_fact_batches(cast(ThetaDataClient, client), job, None, 50, RequestMeter()):
+            found.extend(batch)
+        return found
+
+    facts = asyncio.run(_run())
+    assert client.expiration == "*"
+    assert [fact.values["close"] for fact in facts] == [Decimal("1.5"), Decimal("1.7")]
+    assert all(fact.contract.expiration == FAR for fact in facts)

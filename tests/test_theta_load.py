@@ -203,6 +203,23 @@ def _strikes_csv() -> str:
     return "\n".join(lines) + "\n"
 
 
+def _join_chain(builder: Callable[[date], str], *expirations: date) -> str:
+    """Concatenate history CSV for several expirations under one header.
+
+    Args:
+        builder: Builds one expiration's CSV, including its header.
+        expirations: Expirations to include. The first supplies the header.
+
+    Returns:
+        One CSV body.
+    """
+    parts: list[str] = []
+    for index, expiration in enumerate(expirations):
+        lines = builder(expiration).splitlines()
+        parts.extend(lines if index == 0 else lines[1:])
+    return "\n".join(parts) + "\n"
+
+
 def _chain_handler(hits: list[str]) -> Handler:
     """Return a terminal fake that records every request.
 
@@ -230,6 +247,12 @@ def _chain_handler(hits: list[str]) -> Handler:
         if path.endswith("/option/list/strikes"):
             return web.Response(text=_strikes_csv(), content_type="text/csv")
         expiration = request.query.get("expiration", "")
+        if expiration == "*":
+            if path.endswith("/option/history/eod"):
+                return web.Response(text=_join_chain(_eod_csv, NEAR, FAR), content_type="text/csv")
+            if path.endswith("/option/history/open_interest"):
+                return web.Response(text=_join_chain(_open_interest_csv, NEAR, FAR), content_type="text/csv")
+            return web.Response(status=500, text="unexpected bulk history")
         if expiration == f"{EMPTY:%Y%m%d}":
             return web.Response(status=472, text="NO_DATA")
         bodies = {
@@ -534,7 +557,11 @@ def _strikes_for(captured: Sequence[tuple[PlanJob, PendingFact]], dataset: str, 
     Returns:
         The strike set.
     """
-    return {fact.contract.strike for job, fact in captured if job.dataset == dataset and job.expiration == expiration}
+    return {
+        fact.contract.strike
+        for job, fact in captured
+        if job.dataset == dataset and fact.contract.expiration == expiration
+    }
 
 
 async def _load(
@@ -611,8 +638,8 @@ def test_load_uses_job_intervals_window_and_is_idempotent(tmp_path: Path) -> Non
             lock=tmp_path / "theta.lock",
         )
         assert report.jobs_failed == 0, report.errors
-        assert report.jobs_empty == 5
-        assert report.jobs_done == 10
+        assert report.jobs_empty == 3
+        assert report.jobs_done == 8
         assert report.requests == len(hits)
         assert report.new_rows == len(captured)
         before = len(hits)
@@ -638,7 +665,8 @@ def test_load_uses_job_intervals_window_and_is_idempotent(tmp_path: Path) -> Non
     assert near_quotes and "interval=1m" in near_quotes[0]
     assert far_quotes and "interval=15m" in far_quotes[0]
     assert any(f"expiration={EMPTY:%Y%m%d}" in hit for hit in hits)
-    assert any("history/eod" in hit and "interval=" not in hit for hit in hits)
+    assert any("history/eod" in hit and ("expiration=*" in hit or "expiration=%2A" in hit) for hit in hits)
+    assert any("history/open_interest" in hit and ("expiration=*" in hit or "expiration=%2A" in hit) for hit in hits)
     assert _strikes_for(captured, DATASET_QUOTES, NEAR) == WINDOW
     assert _strikes_for(captured, DATASET_QUOTES, FAR) == WINDOW
     assert _strikes_for(captured, DATASET_OHLC, NEAR) == WINDOW
@@ -665,8 +693,8 @@ def test_load_uses_job_intervals_window_and_is_idempotent(tmp_path: Path) -> Non
     )
     assert census.pending == 0
     assert census.failed == 0
-    assert census.done == 10
-    assert census.empty == 5
+    assert census.done == 8
+    assert census.empty == 3
 
 
 def test_full_chain_and_max_dte(tmp_path: Path) -> None:

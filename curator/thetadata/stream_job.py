@@ -2,8 +2,9 @@
 
 Intraday jobs with a finite strike range list the chain, then stream history
 at the job's interval. The open bar is held only until its timestamp changes,
-which bounds memory to one bar of the chain plus the insert batch. Daily open
-interest and EOD ignore the strike window and stream the full chain. An
+which bounds memory to one bar of the chain plus the insert batch. A bulk job
+asks for ``expiration=*`` and solves ATM separately for each expiration. Daily
+open interest and EOD ignore the strike window and stream the full chain. An
 unlimited strike range does the same.
 
 A 472 from the terminal is an empty job, not a failure. The request meter
@@ -18,16 +19,33 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
 
+from curator.thetadata.client.history_parse import (
+    ParsedEod,
+    ParsedGreeks,
+    ParsedOhlc,
+    ParsedOpenInterest,
+    ParsedQuote,
+)
 from curator.thetadata.client.http import ThetaDataClient
 from curator.thetadata.client.rows import EodRow, GreeksRow, OhlcRow, OpenInterestRow, QuoteRow
 from curator.thetadata.exceptions import ThetaDataNoDataError
 from curator.thetadata.identity import normalize_symbol, parse_strike
-from curator.thetadata.jobs import DATASETS_DAILY, DATASETS_INTRADAY, PlanJob
+from curator.thetadata.jobs import DATASETS_INTRADAY, PlanJob
 from curator.thetadata.mapping import LoadError, PendingFact, map_fact, theta_interval
 from curator.thetadata.window import PricedRow, open_premium, select_strike_window
 
-RowT = QuoteRow | OhlcRow | GreeksRow | OpenInterestRow | EodRow
-FactIdentity = tuple[str, date, Decimal, str, date]
+RowT = (
+    QuoteRow
+    | OhlcRow
+    | GreeksRow
+    | OpenInterestRow
+    | EodRow
+    | ParsedQuote
+    | ParsedOhlc
+    | ParsedGreeks
+    | ParsedOpenInterest
+    | ParsedEod
+)
 
 
 @dataclass
@@ -69,39 +87,82 @@ async def stream_fact_batches(
     if batch_size < 1:
         raise LoadError("batch_size must be >= 1")
     if job.dataset in DATASETS_INTRADAY and strike_range is not None:
-        listed = await _listed_strikes(client, job, meter)
-        if listed:
-            async for batch in _windowed(client, job, listed, strike_range, batch_size, meter):
+        strikes = await _strike_map(client, job, meter)
+        if any(strikes.values()):
+            async for batch in _windowed(client, job, strikes, strike_range, batch_size, meter):
                 yield batch
             return
     async for batch in _unfiltered(client, job, batch_size, meter):
         yield batch
 
 
-async def _listed_strikes(client: ThetaDataClient, job: PlanJob, meter: RequestMeter) -> list[Decimal]:
+async def _strike_map(
+    client: ThetaDataClient,
+    job: PlanJob,
+    meter: RequestMeter,
+) -> dict[date, list[Decimal]]:
+    """List the chain for every expiration this job will window.
+
+    Args:
+        client: Open client.
+        job: Intraday job. A bulk job lists each covered expiration.
+        meter: Request counter. A cached chain is not a call.
+
+    Returns:
+        Expiration to its listed strikes. An empty list means the terminal
+        had no chain, and the loader keeps every strike of that expiration.
+    """
+    expirations = job.covered if job.covered else (job.expiration,)
+    found: dict[date, list[Decimal]] = {}
+    for expiration in expirations:
+        found[expiration] = await _strikes_for(client, job, expiration, meter)
+    return found
+
+
+async def _strikes_for(
+    client: ThetaDataClient,
+    job: PlanJob,
+    expiration: date,
+    meter: RequestMeter,
+) -> list[Decimal]:
     """Read the listed chain for one expiration.
 
     Args:
         client: Open client.
-        job: Job whose expiration is listed.
+        job: Job that may already carry the lead expiration's chain.
+        expiration: Expiration to list.
         meter: Request counter.
 
     Returns:
-        Unique strikes. Empty when the terminal has no chain for that expiration.
+        Unique strikes. Empty when the terminal has no chain.
     """
-    if job.listed_strikes is not None:
+    if job.listed_strikes is not None and expiration == job.expiration:
         return [parse_strike(strike) for strike in job.listed_strikes]
-    cached = client.cached_strikes(job.symbol, job.expiration)
+    cached = client.cached_strikes(job.symbol, expiration)
     if cached is not None:
         return [parse_strike(strike) for strike in cached]
     meter.count += 1
     found: list[Decimal] = []
     try:
-        async for row in client.list_strikes(job.symbol, job.expiration):
+        async for row in client.list_strikes(job.symbol, expiration):
             found.append(parse_strike(row.strike))
     except ThetaDataNoDataError:
         return []
     return found
+
+
+def _request_expiration(job: PlanJob) -> date | str:
+    """Return the expiration query value for one job.
+
+    Args:
+        job: Plan job. A covered job asks for every expiration on that session.
+
+    Returns:
+        ``*`` or the job expiration.
+    """
+    if job.covered:
+        return "*"
+    return job.expiration
 
 
 def _history(client: ThetaDataClient, job: PlanJob) -> AsyncIterator[RowT]:
@@ -120,7 +181,7 @@ def _history(client: ThetaDataClient, job: PlanJob) -> AsyncIterator[RowT]:
     if job.dataset == "quotes":
         return client.iter_quotes(
             job.symbol,
-            job.expiration,
+            _request_expiration(job),
             session_date=job.trade_date,
             right="both",
             interval=theta_interval(_require_interval(job)),
@@ -128,7 +189,7 @@ def _history(client: ThetaDataClient, job: PlanJob) -> AsyncIterator[RowT]:
     if job.dataset == "ohlc":
         return client.iter_ohlc(
             job.symbol,
-            job.expiration,
+            _request_expiration(job),
             session_date=job.trade_date,
             right="both",
             interval=theta_interval(_require_interval(job)),
@@ -136,7 +197,7 @@ def _history(client: ThetaDataClient, job: PlanJob) -> AsyncIterator[RowT]:
     if job.dataset == "greeks_first_order":
         return client.iter_greeks(
             job.symbol,
-            job.expiration,
+            _request_expiration(job),
             session_date=job.trade_date,
             right="both",
             interval=theta_interval(_require_interval(job)),
@@ -144,14 +205,14 @@ def _history(client: ThetaDataClient, job: PlanJob) -> AsyncIterator[RowT]:
     if job.dataset == "open_interest":
         return client.iter_open_interest(
             job.symbol,
-            job.expiration,
+            _request_expiration(job),
             session_date=job.trade_date,
             right="both",
         )
     if job.dataset == "eod":
         return client.iter_eod(
             job.symbol,
-            job.expiration,
+            _request_expiration(job),
             start_date=job.trade_date,
             end_date=job.trade_date,
             right="both",
@@ -195,21 +256,41 @@ async def _rows(client: ThetaDataClient, job: PlanJob, meter: RequestMeter) -> A
         return
 
 
-def _in_scope(job: PlanJob, row: RowT) -> bool:
+def _scope(job: PlanJob) -> frozenset[date] | None:
+    """Return the expirations a bulk job may keep.
+
+    Args:
+        job: Job being loaded.
+
+    Returns:
+        The covered expirations, or ``None`` when the job is one expiration.
+    """
+    if job.covered:
+        return frozenset(job.covered)
+    return None
+
+
+def _in_scope(job: PlanJob, row: RowT, scope: frozenset[date] | None) -> bool:
     """Return whether a row belongs to this job's contract family.
 
     Args:
         job: Job being loaded.
         row: One history row.
+        scope: Covered expirations for a bulk job. ``None`` matches the job
+            expiration only.
 
     Returns:
-        True when the symbol and expiration match the job.
+        True when the symbol matches and the expiration is in scope.
     """
     try:
         symbol = normalize_symbol(row.symbol)
     except ValueError:
         return False
-    return symbol == job.symbol and row.expiration == job.expiration
+    if symbol != job.symbol:
+        return False
+    if scope is not None:
+        return row.expiration in scope
+    return row.expiration == job.expiration
 
 
 def _as_priced(row: RowT) -> PricedRow:
@@ -224,7 +305,7 @@ def _as_priced(row: RowT) -> PricedRow:
     Raises:
         LoadError: A daily row arrived on an intraday job.
     """
-    if isinstance(row, (QuoteRow, OhlcRow, GreeksRow)):
+    if isinstance(row, (QuoteRow, ParsedQuote, OhlcRow, ParsedOhlc, GreeksRow, ParsedGreeks)):
         return row
     raise LoadError("intraday job returned a daily row")
 
@@ -247,48 +328,23 @@ def _strike_of(row: RowT) -> Decimal:
         raise LoadError("row strike is not usable") from exc
 
 
-def _identity(job: PlanJob, fact: PendingFact) -> FactIdentity:
-    """Return the fact identity used to drop duplicates inside one job.
+def _append(batch: list[PendingFact], job: PlanJob, row: RowT) -> None:
+    """Append a mapped row.
 
-    Args:
-        job: Job being loaded.
-        fact: Mapped fact.
-
-    Returns:
-        Contract key plus the conflict timestamp or session date.
-
-    Raises:
-        LoadError: The fact has no session timestamp or date.
-    """
-    marker = fact.values["date"] if job.dataset in DATASETS_DAILY else fact.values["ts"]
-    if not isinstance(marker, date):
-        raise LoadError("fact is missing its session time")
-    return (fact.contract.symbol, fact.contract.expiration, fact.contract.strike, fact.contract.right, marker)
-
-
-def _remember(
-    batch: list[PendingFact],
-    seen: set[FactIdentity],
-    job: PlanJob,
-    row: RowT,
-) -> None:
-    """Append a row unless this job already emitted that conflict key.
+    Duplicate conflict keys inside one batch are collapsed when the batch is
+    written. A key that appears again in a later batch updates the same row.
+    The upsert stays idempotent, so the job does not keep a set of every key
+    it has already emitted.
 
     Args:
         batch: Batch being filled.
-        seen: Identities already emitted.
         job: Job being loaded.
         row: In-scope row.
 
     Returns:
         None.
     """
-    fact = map_fact(job, row)
-    identity = _identity(job, fact)
-    if identity in seen:
-        return
-    seen.add(identity)
-    batch.append(fact)
+    batch.append(map_fact(job, row))
 
 
 async def _unfiltered(
@@ -309,11 +365,11 @@ async def _unfiltered(
         Fact batches.
     """
     batch: list[PendingFact] = []
-    seen: set[FactIdentity] = set()
+    scope = _scope(job)
     async for row in _rows(client, job, meter):
-        if not _in_scope(job, row):
+        if not _in_scope(job, row, scope):
             continue
-        _remember(batch, seen, job, row)
+        _append(batch, job, row)
         if len(batch) >= batch_size:
             yield batch
             batch = []
@@ -341,44 +397,104 @@ def _solve(listed: list[Decimal], held: list[PricedRow], strike_range: int) -> f
     return select_strike_window(listed, anchor, strike_range).strikes
 
 
-def _take_open(
+class _ExpirationWindow:
+    """Open-bar hold for one expiration.
+
+    ATM is solved from that expiration's own first timestamp, not from the
+    first timestamp of a mixed ``expiration=*`` response.
+    """
+
+    def __init__(self, listed: list[Decimal], strike_range: int) -> None:
+        """Store the chain and the window width.
+
+        Args:
+            listed: Strikes from ``option/list/strikes``. Non-empty.
+            strike_range: Strikes on each side of ATM.
+        """
+        self._listed = listed
+        self._strike_range = strike_range
+        self._window: frozenset[Decimal] | None = None
+        self._held: list[PricedRow] = []
+        self._first: datetime | None = None
+
+    def push(self, row: PricedRow) -> list[PricedRow]:
+        """Accept one later row and return any rows now ready to store.
+
+        Args:
+            row: In-scope priced row for this expiration.
+
+        Returns:
+            Rows whose strike is inside the window. Empty while the open bar
+            is still being collected.
+        """
+        if self._window is None and (self._first is None or row.timestamp == self._first):
+            self._first = row.timestamp
+            self._held.append(row)
+            return []
+        ready: list[PricedRow] = []
+        if self._window is None:
+            self._window = _solve(self._listed, self._held, self._strike_range)
+            ready.extend(held for held in self._held if _strike_of(held) in self._window)
+            self._held = []
+        if self._window is not None and _strike_of(row) in self._window:
+            ready.append(row)
+        return ready
+
+    def finish(self) -> list[PricedRow]:
+        """Solve a chain whose response never left the open bar.
+
+        Returns:
+            Open-bar rows inside the window.
+        """
+        if not self._held:
+            return []
+        self._window = _solve(self._listed, self._held, self._strike_range)
+        ready = [held for held in self._held if _strike_of(held) in self._window]
+        self._held = []
+        return ready
+
+
+def _fill(
     batch: list[PendingFact],
-    seen: set[FactIdentity],
     job: PlanJob,
-    held: list[PricedRow],
-    window: frozenset[Decimal],
-) -> None:
-    """Keep open-bar rows whose strike is inside the window.
+    rows: list[PricedRow],
+    batch_size: int,
+) -> tuple[list[list[PendingFact]], list[PendingFact]]:
+    """Append rows and split off full batches.
 
     Args:
-        batch: Batch being filled.
-        seen: Identities already emitted.
-        job: Intraday job.
-        held: Open-bar rows.
-        window: Strikes to store.
+        batch: Batch being filled. Mutated until it fills, then replaced.
+        job: Job being loaded.
+        rows: Rows ready to store.
+        batch_size: Maximum facts per batch.
 
     Returns:
-        None.
+        Full batches, and the batch that still has room.
     """
-    for row in held:
-        if _strike_of(row) in window:
-            _remember(batch, seen, job, row)
+    filled: list[list[PendingFact]] = []
+    for row in rows:
+        _append(batch, job, row)
+        if len(batch) >= batch_size:
+            filled.append(batch)
+            batch = []
+    return filled, batch
 
 
 async def _windowed(
     client: ThetaDataClient,
     job: PlanJob,
-    listed: list[Decimal],
+    strikes: dict[date, list[Decimal]],
     strike_range: int,
     batch_size: int,
     meter: RequestMeter,
 ) -> AsyncIterator[list[PendingFact]]:
-    """Stream an intraday job and drop strikes outside the window.
+    """Stream an intraday job and drop strikes outside each expiration's window.
 
     Args:
         client: Open client.
-        job: Quote, OHLC, or greeks job.
-        listed: Non-empty chain.
+        job: Quote, OHLC, or greeks job. A bulk job windows each covered expiration.
+        strikes: Listed chain per expiration. An empty chain keeps every strike
+            of that expiration.
         strike_range: Strikes on each side of ATM.
         batch_size: Maximum facts per batch.
         meter: Request counter.
@@ -386,33 +502,30 @@ async def _windowed(
     Yields:
         Fact batches containing only window strikes.
     """
-    window: frozenset[Decimal] | None = None
-    held: list[PricedRow] = []
-    first: datetime | None = None
+    scope = _scope(job)
+    windows: dict[date, _ExpirationWindow | None] = {}
     batch: list[PendingFact] = []
-    seen: set[FactIdentity] = set()
     async for row in _rows(client, job, meter):
-        if not _in_scope(job, row):
+        if not _in_scope(job, row, scope):
             continue
         priced = _as_priced(row)
-        if window is None and (first is None or priced.timestamp == first):
-            first = priced.timestamp
-            held.append(priced)
-            continue
+        expiration = priced.expiration
+        if expiration not in windows:
+            listed = strikes.get(expiration, [])
+            windows[expiration] = _ExpirationWindow(listed, strike_range) if listed else None
+        window = windows[expiration]
         if window is None:
-            window = _solve(listed, held, strike_range)
-            _take_open(batch, seen, job, held, window)
-            held = []
-            if len(batch) >= batch_size:
-                yield batch
-                batch = []
-        if window is not None and _strike_of(priced) in window:
-            _remember(batch, seen, job, priced)
-            if len(batch) >= batch_size:
-                yield batch
-                batch = []
-    if held:
-        window = _solve(listed, held, strike_range)
-        _take_open(batch, seen, job, held, window)
+            ready = [priced]
+        else:
+            ready = window.push(priced)
+        filled, batch = _fill(batch, job, ready, batch_size)
+        for full in filled:
+            yield full
+    for window in windows.values():
+        if window is None:
+            continue
+        filled, batch = _fill(batch, job, window.finish(), batch_size)
+        for full in filled:
+            yield full
     if batch:
         yield batch

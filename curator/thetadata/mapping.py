@@ -1,7 +1,7 @@
 """Map ThetaData rows onto theta-schema insert values.
 
-Timestamps go through ``parse_thetadata_timestamp``, so a zone-less Eastern
-wall time becomes a ``timestamptz``. The bar length stored on each intraday
+Zone-less Eastern wall times are attached to America/New_York directly, so a
+row does not round-trip through an ISO string. The bar length stored on each intraday
 row is the plan job's ``interval_s``, not a length inferred from the payload.
 ``underlying_price`` is copied onto the greek row and is not read back as spot.
 
@@ -12,11 +12,23 @@ Conflict targets are TD-2's ``CONFLICT_COLUMNS``. Contracts are keyed by
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from decimal import Decimal
-from typing import Mapping
+from typing import Mapping, cast
 
-from curator.thetadata.client.rows import EodRow, GreeksRow, OhlcRow, OpenInterestRow, QuoteRow, ThetaRow
+from curator.thetadata.client.history_parse import (
+    EOD_TYPES,
+    GREEKS_TYPES,
+    OHLC_TYPES,
+    OPEN_INTEREST_TYPES,
+    QUOTE_TYPES,
+    ParsedEod,
+    ParsedGreeks,
+    ParsedOhlc,
+    ParsedOpenInterest,
+    ParsedQuote,
+)
+from curator.thetadata.client.rows import EodRow, GreeksRow, OhlcRow, OpenInterestRow, QuoteRow
 from curator.thetadata.identity import normalize_symbol, parse_right, parse_strike
 from curator.thetadata.jobs import (
     DATASET_EOD,
@@ -28,9 +40,15 @@ from curator.thetadata.jobs import (
     PlanJob,
 )
 from curator.thetadata.models.theta import CONFLICT_COLUMNS
-from curator.thetadata.time import parse_thetadata_timestamp
+from curator.thetadata.time import EASTERN
 
 Cell = Decimal | int | datetime | date | None
+QuoteLike = QuoteRow | ParsedQuote
+OhlcLike = OhlcRow | ParsedOhlc
+GreeksLike = GreeksRow | ParsedGreeks
+OpenInterestLike = OpenInterestRow | ParsedOpenInterest
+EodLike = EodRow | ParsedEod
+HistoryLike = QuoteLike | OhlcLike | GreeksLike | OpenInterestLike | EodLike
 _NONEGATIVE_GREEKS = frozenset({"bid", "ask", "implied_vol", "underlying_price"})
 
 
@@ -257,7 +275,8 @@ def wall_time_to_timestamptz(value: datetime) -> datetime:
 
     The fall-back hour uses the earlier, daylight instant, which is what
     ``parse_thetadata_timestamp`` does. A wall time that does not exist on the
-    spring-forward morning is rejected.
+    spring-forward morning is rejected. Sub-millisecond digits are dropped so
+    the stored instant matches the milliseconds the terminal sends.
 
     Args:
         value: Naive timestamp from the row parser.
@@ -270,14 +289,15 @@ def wall_time_to_timestamptz(value: datetime) -> datetime:
     """
     if value.tzinfo is not None:
         raise LoadError("ThetaData v3 timestamps are zone-less America/New_York times")
-    text = value.isoformat(sep="T", timespec="milliseconds")
-    try:
-        return parse_thetadata_timestamp(text)
-    except ValueError as exc:
-        raise LoadError("ThetaData v3 timestamp is not an America/New_York time") from exc
+    wall = value.replace(microsecond=(value.microsecond // 1000) * 1000)
+    aware = wall.replace(tzinfo=EASTERN)
+    back = aware.astimezone(timezone.utc).astimezone(EASTERN).replace(tzinfo=None)
+    if back != wall:
+        raise LoadError("ThetaData v3 timestamp is not an America/New_York time")
+    return aware
 
 
-def map_fact(job: PlanJob, row: ThetaRow) -> PendingFact:
+def map_fact(job: PlanJob, row: HistoryLike) -> PendingFact:
     """Map one parsed terminal row into a fact waiting for ``contract_id``.
 
     Args:
@@ -401,12 +421,21 @@ DO UPDATE SET {assignments}
 """
 
 
-def _expect[T: ThetaRow](row: ThetaRow, kind: type[T]) -> T:
-    """Return ``row`` when it is ``kind``.
+_KIND_TYPES: dict[type, tuple[type, ...]] = {
+    QuoteRow: QUOTE_TYPES,
+    OhlcRow: OHLC_TYPES,
+    GreeksRow: GREEKS_TYPES,
+    OpenInterestRow: OPEN_INTEREST_TYPES,
+    EodRow: EOD_TYPES,
+}
+
+
+def _expect[T: HistoryLike](row: HistoryLike, kind: type) -> T:
+    """Return ``row`` when it is ``kind`` or the slot row for that dataset.
 
     Args:
-        row: Parsed terminal row.
-        kind: Expected row class.
+        row: Parsed terminal row. Pydantic models and history slot rows both match.
+        kind: Expected Pydantic row class.
 
     Returns:
         The same row.
@@ -414,12 +443,12 @@ def _expect[T: ThetaRow](row: ThetaRow, kind: type[T]) -> T:
     Raises:
         LoadError: ``row`` is a different dataset's row.
     """
-    if isinstance(row, kind):
-        return row
+    if isinstance(row, _KIND_TYPES[kind]):
+        return cast(T, row)
     raise LoadError("row does not match the job dataset")
 
 
-def _contract(row: QuoteRow | OhlcRow | GreeksRow | OpenInterestRow | EodRow) -> ContractKey:
+def _contract(row: HistoryLike) -> ContractKey:
     """Build the contracts natural key.
 
     Args:
@@ -501,7 +530,7 @@ def _premium(value: Decimal | None, *, missing_zero: bool) -> Decimal:
     return value
 
 
-def _map_quote(job: PlanJob, row: QuoteRow) -> PendingFact:
+def _map_quote(job: PlanJob, row: QuoteLike) -> PendingFact:
     """Map one NBBO quote.
 
     Args:
@@ -528,7 +557,7 @@ def _map_quote(job: PlanJob, row: QuoteRow) -> PendingFact:
     )
 
 
-def _map_ohlc(job: PlanJob, row: OhlcRow) -> PendingFact:
+def _map_ohlc(job: PlanJob, row: OhlcLike) -> PendingFact:
     """Map one OHLC bar.
 
     Args:
@@ -576,7 +605,7 @@ def _greek_value(name: str, value: Decimal | None) -> Decimal:
     return value
 
 
-def _map_greeks(job: PlanJob, row: GreeksRow) -> PendingFact:
+def _map_greeks(job: PlanJob, row: GreeksLike) -> PendingFact:
     """Map one first-order greek.
 
     Gamma is not stored. ``underlying_price`` is stored and is not spot.
@@ -610,7 +639,7 @@ def _map_greeks(job: PlanJob, row: GreeksRow) -> PendingFact:
     )
 
 
-def _map_open_interest(job: PlanJob, row: OpenInterestRow) -> PendingFact:
+def _map_open_interest(job: PlanJob, row: OpenInterestLike) -> PendingFact:
     """Map one open-interest print.
 
     The session key is the job's trade date, which is the session that was
@@ -645,7 +674,7 @@ def _session_close(day: date) -> datetime:
     return wall_time_to_timestamptz(datetime(day.year, day.month, day.day, 16, 0))
 
 
-def _map_eod(job: PlanJob, row: EodRow) -> PendingFact:
+def _map_eod(job: PlanJob, row: EodLike) -> PendingFact:
     """Map one end-of-day report.
 
     The session key is the job's trade date. Missing bid, ask, size, exchange,

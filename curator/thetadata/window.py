@@ -32,7 +32,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 
-from curator.thetadata.client.rows import GreeksRow, OhlcRow, QuoteRow
+from curator.thetadata.client.history_parse import ParsedOhlc, PricedHistory
+from curator.thetadata.client.rows import OhlcRow
 from curator.thetadata.identity import RIGHT_CALL, RIGHT_PUT
 
 DEFAULT_STRIKE_RANGE = 125
@@ -42,7 +43,7 @@ METHOD_CENTER = "chain_center"
 METHOD_UNLIMITED = "unlimited"
 
 _UNLIMITED = frozenset({"all", "unlimited", "*"})
-PricedRow = QuoteRow | OhlcRow | GreeksRow
+PricedRow = PricedHistory
 
 
 class StrikeWindowError(ValueError):
@@ -99,7 +100,7 @@ def open_premium(row: PricedRow) -> Decimal | None:
     Returns:
         The premium, or ``None`` when a quote or greek is missing a side.
     """
-    if isinstance(row, OhlcRow):
+    if isinstance(row, (OhlcRow, ParsedOhlc)):
         return row.open
     if row.bid is None or row.ask is None:
         return None

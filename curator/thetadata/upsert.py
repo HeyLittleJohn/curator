@@ -224,7 +224,7 @@ def open_engine(
         url,
         echo=False,
         hide_parameters=True,
-        pool_pre_ping=True,
+        pool_pre_ping=False,
         pool_size=5 if pool_size is None else pool_size,
         max_overflow=10 if max_overflow is None else max_overflow,
     )

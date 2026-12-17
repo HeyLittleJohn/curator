@@ -4,8 +4,11 @@ A job is one dataset, one NYSE session, and one listed expiration. Intraday
 datasets carry a single bar length. Daily open interest and EOD leave the
 interval empty because those requests cover the full strike chain.
 
-Workers claim these records from ``theta.progress``. The dataclass is a
-top-level type so ``aiomultiprocess`` can pickle it into a worker process.
+A bulk job still uses one progress key. ``expiration`` is the latest expiration
+the request covers, and ``covered`` lists every expiration that response is
+allowed to keep. ``covered`` is null for a per-expiration job. Workers claim
+these records from ``theta.progress``. The dataclass is a top-level type so
+``aiomultiprocess`` can pickle it into a worker process.
 """
 
 from __future__ import annotations
@@ -50,6 +53,10 @@ class PlanJob:
             when the parent already fetched them. ``None`` means the worker
             should list them. An empty tuple means the terminal had no strikes.
             Not part of the progress identity.
+        covered: Expirations kept from one ``expiration=*`` response. ``None``
+            requests this job's expiration only. The progress key stays
+            ``(dataset, trade_date, expiration)``, and ``expiration`` is the
+            latest date in ``covered``.
     """
 
     dataset: str
@@ -59,6 +66,7 @@ class PlanJob:
     symbol: str = SYMBOL_SPXW
     calendar_dte: int = 0
     listed_strikes: tuple[Decimal, ...] | None = field(default=None, compare=False, hash=False)
+    covered: tuple[date, ...] | None = None
 
     def key(self) -> tuple[str, date, date]:
         """Return the progress-table identity.
@@ -67,3 +75,38 @@ class PlanJob:
             ``(dataset, trade_date, expiration)``.
         """
         return (self.dataset, self.trade_date, self.expiration)
+
+
+def encode_covered(covered: tuple[date, ...] | None) -> str | None:
+    """Encode covered expirations for ``theta.progress.covered``.
+
+    Args:
+        covered: Expirations one bulk request will keep, or ``None`` for a
+            single-expiration job.
+
+    Returns:
+        Comma-separated ISO dates, sorted, or ``None``.
+    """
+    if not covered:
+        return None
+    return ",".join(day.isoformat() for day in sorted(set(covered)))
+
+
+def decode_covered(value: object) -> tuple[date, ...] | None:
+    """Decode ``theta.progress.covered``.
+
+    Args:
+        value: Stored text, or ``None``.
+
+    Returns:
+        Sorted expiration dates, or ``None`` when the row is per expiration.
+
+    Raises:
+        ValueError: The text is not a list of ISO dates.
+    """
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    return tuple(sorted(date.fromisoformat(part) for part in text.split(",")))

@@ -39,7 +39,13 @@ from curator.thetadata.progress import (
     ProgressError,
 )
 from curator.thetadata.report import collect_storage, empty_bytes
-from curator.thetadata.upsert import ContractIdCache, contract_cache_for, temp_prepare_sql, uncached_contract_keys
+from curator.thetadata.upsert import (
+    ContractIdCache,
+    contract_cache_for,
+    open_engine,
+    temp_prepare_sql,
+    uncached_contract_keys,
+)
 
 
 def _job(
@@ -492,9 +498,9 @@ def _option(command: TyperCommand, flag: str) -> TyperOption:
     raise AssertionError(f"{flag} is not registered")
 
 
-def test_batch_size_defaults_to_ten_thousand() -> None:
-    """Load commands use the larger batch and can still request exact counts."""
-    assert DEFAULT_BATCH_SIZE == 10_000
+def test_batch_size_defaults_to_fifty_thousand() -> None:
+    """Load commands copy 50000 rows per insert and can still request exact counts."""
+    assert DEFAULT_BATCH_SIZE == 50_000
     assert Settings.model_fields["batch_size"].default == DEFAULT_BATCH_SIZE
     assert inspect.signature(run_backfill).parameters["batch_size"].default == DEFAULT_BATCH_SIZE
     assert inspect.signature(run_backfill).parameters["exact_counts"].default is False
@@ -523,3 +529,19 @@ def test_batch_size_defaults_to_ten_thousand() -> None:
     assert all("--exact-counts" not in param.opts for param in nightly.params)
     with pytest.raises(Exception, match="No such option: --exact-counts"):
         nightly.make_context("nightly", ["--exact-counts"])
+
+
+def test_reused_worker_engine_skips_pre_ping() -> None:
+    """A sized worker pool does not ping before each fact batch. The default engine does.
+
+    The URL is a dummy postgresql URL. Creating the engine does not connect.
+    """
+    url = "postgresql://unused:unused@127.0.0.1:1/unused"
+    worker = open_engine(url, pool_size=1, max_overflow=1)
+    default = open_engine(url)
+    try:
+        assert worker.pool._pre_ping is False
+        assert default.pool._pre_ping is True
+    finally:
+        worker.dispose()
+        default.dispose()
