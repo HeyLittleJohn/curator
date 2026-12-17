@@ -17,7 +17,7 @@ import json
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from datetime import date
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any, Literal, TypeVar
 
 import aiohttp
@@ -34,6 +34,14 @@ from curator.thetadata.client.errors import (
     sanitize_text,
 )
 from curator.thetadata.client.failure import tag_failure
+from curator.thetadata.client.history_parse import (
+    ParsedEod,
+    ParsedGreeks,
+    ParsedOhlc,
+    ParsedOpenInterest,
+    ParsedQuote,
+    iter_parsed_history,
+)
 from curator.thetadata.client.retry import backoff_delay, equal_jitter_delay
 from curator.thetadata.client.rows import (
     ContractRow,
@@ -329,7 +337,7 @@ class ThetaDataClient:
         right: str | None = None,
         interval: str = "1m",
         response_format: ResponseFormat = "csv",
-    ) -> AsyncIterator[QuoteRow]:
+    ) -> AsyncIterator[QuoteRow | ParsedQuote]:
         """Stream NBBO quotes. The default interval is 1 minute.
 
         Args:
@@ -346,7 +354,7 @@ class ThetaDataClient:
         Yields:
             One quote row.
         """
-        async for row in self._iter_models(
+        async for row in self._iter_history(
             "option/history/quote",
             _history_params(
                 symbol,
@@ -375,7 +383,7 @@ class ThetaDataClient:
         right: str | None = None,
         interval: str = "1m",
         response_format: ResponseFormat = "csv",
-    ) -> AsyncIterator[OhlcRow]:
+    ) -> AsyncIterator[OhlcRow | ParsedOhlc]:
         """Stream OHLC bars. The default interval is 1 minute.
 
         Args:
@@ -392,7 +400,7 @@ class ThetaDataClient:
         Yields:
             One OHLC row.
         """
-        async for row in self._iter_models(
+        async for row in self._iter_history(
             "option/history/ohlc",
             _history_params(
                 symbol,
@@ -420,7 +428,7 @@ class ThetaDataClient:
         strike: Decimal | float | str | None = None,
         right: str | None = None,
         response_format: ResponseFormat = "csv",
-    ) -> AsyncIterator[OpenInterestRow]:
+    ) -> AsyncIterator[OpenInterestRow | ParsedOpenInterest]:
         """Stream open interest.
 
         Args:
@@ -436,7 +444,7 @@ class ThetaDataClient:
         Yields:
             One open-interest row.
         """
-        async for row in self._iter_models(
+        async for row in self._iter_history(
             "option/history/open_interest",
             _history_params(
                 symbol,
@@ -463,7 +471,7 @@ class ThetaDataClient:
         strike: Decimal | float | str | None = None,
         right: str | None = None,
         response_format: ResponseFormat = "csv",
-    ) -> AsyncIterator[EodRow]:
+    ) -> AsyncIterator[EodRow | ParsedEod]:
         """Stream end-of-day reports between two sessions, inclusive.
 
         Args:
@@ -478,7 +486,7 @@ class ThetaDataClient:
         Yields:
             One end-of-day row.
         """
-        async for row in self._iter_models(
+        async for row in self._iter_history(
             "option/history/eod",
             _history_params(
                 symbol,
@@ -507,7 +515,7 @@ class ThetaDataClient:
         right: str | None = None,
         interval: str = "1m",
         response_format: ResponseFormat = "csv",
-    ) -> AsyncIterator[GreeksRow]:
+    ) -> AsyncIterator[GreeksRow | ParsedGreeks]:
         """Stream first-order greeks and IV, including ``underlying_price``.
 
         There is no argument for second-order, third-order, ``greeks/all``, or
@@ -527,7 +535,7 @@ class ThetaDataClient:
         Yields:
             One first-order greek row.
         """
-        async for row in self._iter_models(
+        async for row in self._iter_history(
             "option/history/greeks/first_order",
             _history_params(
                 symbol,
@@ -572,6 +580,31 @@ class ThetaDataClient:
         """
         path = require_standard_endpoint(endpoint)
         query = _query(params, response_format)
+        async for record in self._open_rows(path, query, lambda response: _records(response, response_format)):
+            yield record
+
+    async def _open_rows(
+        self,
+        path: str,
+        query: Mapping[str, str],
+        read: Callable[[aiohttp.ClientResponse], AsyncIterator[Any]],
+    ) -> AsyncIterator[Any]:
+        """Open one Standard request and stream rows from a 200 body.
+
+        Args:
+            path: Normalized endpoint path.
+            query: Validated query parameters.
+            read: Turns the response into rows. CSV history uses the slot parser.
+
+        Yields:
+            One row from ``read``.
+
+        Raises:
+            ThetaDataNoDataError: The terminal reported no rows.
+            ThetaDataRateLimitError: The account stayed rate limited after retries.
+            ThetaDataTerminalUnreachableError: The terminal could not be reached.
+            ThetaDataRequestError: The parameters or a row were rejected.
+        """
         validate_chain_request(path, query)
         yielded = False
         for attempt in range(_attempt_budget(self.settings)):
@@ -589,7 +622,7 @@ class ThetaDataClient:
                             retry_after = _retry_after(response)
                             logger.warning("ThetaData %s returned HTTP %s; retrying", path, response.status)
                         else:
-                            async for record in _records(response, response_format):
+                            async for record in read(response):
                                 yielded = True
                                 yield record
                             return
@@ -602,6 +635,35 @@ class ThetaDataClient:
                 _warn_retry(path, exc)
             await self._pause(attempt, retry_after, kind or "transient")
         raise ThetaDataTerminalUnreachableError(_terminal_message(path))
+
+    async def _iter_history(
+        self,
+        endpoint: str,
+        params: Mapping[str, Any],
+        model: type[RowT],
+        response_format: ResponseFormat,
+    ) -> AsyncIterator[Any]:
+        """Stream a history endpoint.
+
+        CSV skips the dict and Pydantic row. NDJSON stays on ``model``.
+
+        Args:
+            endpoint: Standard history path.
+            params: Query parameters.
+            model: Pydantic row type, also the key for the CSV builder.
+            response_format: ``csv`` or ``ndjson``.
+
+        Yields:
+            One history row.
+        """
+        if response_format == "csv":
+            path = require_standard_endpoint(endpoint)
+            query = _query(params, response_format)
+            async for row in self._open_rows(path, query, lambda response: _parsed_history(response, model)):
+                yield row
+            return
+        async for row in self._iter_models(endpoint, params, model, response_format):
+            yield row
 
     async def _iter_models(
         self,
@@ -1210,7 +1272,7 @@ async def _response_chunks(response: aiohttp.ClientResponse) -> AsyncIterator[by
 async def _records(
     response: aiohttp.ClientResponse,
     response_format: ResponseFormat,
-) -> AsyncIterator[dict[str, Any]]:
+) -> AsyncIterator[Mapping[str, Any]]:
     """Parse a successful body into row dictionaries.
 
     Args:
@@ -1226,8 +1288,28 @@ async def _records(
     try:
         lines = iter_text_lines(_response_chunks(response))
         async for record in iter_response_records(lines, response_format):
-            yield dict(record)
+            yield record
     except (ValueError, UnicodeError, csv.Error) as exc:
+        raise ThetaDataRequestError("ThetaData row could not be parsed.") from exc
+
+
+async def _parsed_history(response: aiohttp.ClientResponse, model: type[Any]) -> AsyncIterator[Any]:
+    """Parse a history CSV body into slot rows.
+
+    Args:
+        response: Open 200 response.
+        model: History model selecting the builder.
+
+    Yields:
+        One slot row.
+
+    Raises:
+        ThetaDataRequestError: A line cannot be parsed.
+    """
+    try:
+        async for row in iter_parsed_history(iter_text_lines(_response_chunks(response)), model):
+            yield row
+    except (ValueError, UnicodeError, csv.Error, InvalidOperation) as exc:
         raise ThetaDataRequestError("ThetaData row could not be parsed.") from exc
 
 

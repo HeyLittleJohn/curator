@@ -400,8 +400,10 @@ def test_progress_migration_adds_interval_and_claim_index() -> None:
     assert "ck_progress_status" in sql
     assert "interval_s" in sql
     assert "add column error" in sql
+    assert "add column covered" in sql
     progress = ThetaBase.metadata.tables[f"{THETA_SCHEMA}.progress"]
     assert progress.columns["error"].nullable is True
+    assert progress.columns["covered"].nullable is True
     assert progress.columns["interval_s"].nullable is True
     assert {index.name for index in progress.indexes} >= {"ix_progress_claim", "ix_progress_running"}
     assert "34551fa734e8" not in sql

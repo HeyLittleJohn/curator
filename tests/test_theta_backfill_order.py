@@ -221,7 +221,7 @@ def test_claim_is_newest_first_and_oldest_reverses_it() -> None:
     rest = store.claim(20)
     claimed = first + rest
     keys = _keys(claimed)
-    assert len(keys) == 12
+    assert len(keys) == 9
     assert keys == sorted(keys, reverse=True)
     assert keys[0] == (newest_day, date(2022, 6, 17), "quotes")
     assert keys[-1][0] == date(2022, 5, 16)

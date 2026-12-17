@@ -7,8 +7,11 @@ already in the listed set.
 
 Intraday datasets use a 1-minute bar when calendar DTE is 0 through 5, and a
 15-minute bar otherwise. The cutoff and both lengths are arguments. Open
-interest and EOD are daily: each job still names one expiration, the interval
-is empty, and the downloader covers the full strike chain.
+interest and EOD are daily and, when a session has more than one selected
+expiration, one ``expiration=*`` job covers that session. The progress key is
+the latest expiration, and ``covered`` lists the rest. One-minute jobs stay
+per expiration. Fifteen-minute quotes, OHLC, and greeks stay per expiration
+unless that dataset's bulk setting is on.
 
 Selection follows the VolSignals 3D windows. Calendar DTE 0 through 40 keeps
 every listed expiration. Weekly Fridays that are not the third Friday are kept
@@ -46,6 +49,7 @@ from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
 from typing import Protocol
 
+from curator.thetadata.bulk import coalesce_jobs
 from curator.thetadata.calendar import trading_sessions
 from curator.thetadata.config import (
     BACKFILL_START,
@@ -56,9 +60,19 @@ from curator.thetadata.config import (
     ROLL_IN_EXPIRATION_DTE,
     STANDARD_EXPIRATION_DTE,
     WEEKLY_EXPIRATION_DTE,
+    get_settings,
 )
 from curator.thetadata.identity import calendar_dte, interval_seconds_for_dte
-from curator.thetadata.jobs import DATASET_NAMES, DATASETS, DATASETS_INTRADAY, SYMBOL_SPXW, PlanJob
+from curator.thetadata.jobs import (
+    DATASET_GREEKS_FIRST_ORDER,
+    DATASET_NAMES,
+    DATASET_OHLC,
+    DATASET_QUOTES,
+    DATASETS,
+    DATASETS_INTRADAY,
+    SYMBOL_SPXW,
+    PlanJob,
+)
 from curator.thetadata.progress import (
     STALE_RUNNING_AFTER,
     MemoryProgressStore,
@@ -379,6 +393,7 @@ def run_plan(
     roll_in_dte: int = ROLL_IN_EXPIRATION_DTE,
     stale_after: timedelta = STALE_RUNNING_AFTER,
     materialize: bool = True,
+    bulk_15m: Mapping[str, bool] | None = None,
 ) -> PlanResult:
     """Plan jobs and queue the ones that are not already finished.
 
@@ -410,6 +425,9 @@ def run_plan(
         stale_after: Running rows older than this are reset to pending first.
         materialize: When true, ``jobs`` lists the pending queue. The queue
             itself is still synced one session at a time.
+        bulk_15m: Whether 900-second quotes, OHLC, and greeks use ``expiration=*``.
+            ``None`` reads ``THETADATA_BULK_15M_*``. Daily EOD and open interest
+            always coalesce. One-minute jobs do not.
 
     Returns:
         Counts and, when requested, the pending jobs.
@@ -428,6 +446,7 @@ def run_plan(
     listed = tuple(sorted(set(expirations)))
     kept, dropped = partition_expirations(listed, plan_end=anchor, horizon_days=horizon_days)
     store = queue if queue is not None else MemoryProgressStore()
+    fifteen = _bulk_15m(bulk_15m)
     reset_running = store.reset_stale(
         datetime.now(timezone.utc) - stale_after,
         start=effective_start,
@@ -438,25 +457,26 @@ def run_plan(
     tally = _Tally(selected, near_interval_s, far_interval_s)
     parts: list[SyncStats] = []
     for session in sessions:
-        parts.append(
-            store.sync(
-                _counted_session(
-                    session.trade_date,
-                    kept,
-                    datasets=selected,
-                    max_dte=max_dte,
-                    one_minute_max_dte=one_minute_max_dte,
-                    near_interval_s=near_interval_s,
-                    far_interval_s=far_interval_s,
-                    near_dte=near_dte,
-                    weekly_dte=weekly_dte,
-                    standard_dte=standard_dte,
-                    roll_in_dte=roll_in_dte,
-                    tally=tally,
-                    keys=keys if materialize else None,
-                )
+        produced = tuple(
+            iter_jobs(
+                (session.trade_date,),
+                kept,
+                datasets=selected,
+                max_dte=max_dte,
+                one_minute_max_dte=one_minute_max_dte,
+                near_interval_s=near_interval_s,
+                far_interval_s=far_interval_s,
+                near_dte=near_dte,
+                weekly_dte=weekly_dte,
+                standard_dte=standard_dte,
+                roll_in_dte=roll_in_dte,
             )
         )
+        stored = store.stored_jobs(start=session.trade_date, end=session.trade_date, datasets=selected)
+        coalesced, drops = coalesce_jobs(produced, stored, bulk_15m=fifteen)
+        if drops:
+            store.drop_open_rows(drops)
+        parts.append(store.sync(_counted(coalesced, tally=tally, keys=keys if materialize else None)))
     stats = _merge_stats(parts)
     pending: tuple[PlanJob, ...] = ()
     if materialize and sessions:
@@ -582,57 +602,43 @@ def _fetch_spxw_expirations(api_base_url: str) -> list[date]:
 fetch_spxw_expirations: Callable[[str], list[date]] = _fetch_spxw_expirations
 
 
-def _counted_session(
-    session: date,
-    expirations: Sequence[date],
+def _bulk_15m(override: Mapping[str, bool] | None) -> Mapping[str, bool]:
+    """Return the 15-minute bulk switches.
+
+    Args:
+        override: Caller switches. ``None`` reads settings, which default to off.
+
+    Returns:
+        Dataset name to whether a 900-second job may use ``expiration=*``.
+    """
+    if override is not None:
+        return override
+    settings = get_settings()
+    return {
+        DATASET_QUOTES: settings.bulk_15m_quotes,
+        DATASET_OHLC: settings.bulk_15m_ohlc,
+        DATASET_GREEKS_FIRST_ORDER: settings.bulk_15m_greeks,
+    }
+
+
+def _counted(
+    jobs: Sequence[PlanJob],
     *,
-    datasets: Sequence[str],
-    max_dte: int | None,
-    one_minute_max_dte: int,
-    near_interval_s: int,
-    far_interval_s: int,
-    near_dte: int,
-    weekly_dte: int,
-    standard_dte: int,
-    roll_in_dte: int,
     tally: _Tally,
     keys: set[tuple[str, date, date]] | None,
 ) -> Iterator[PlanJob]:
-    """Yield one session's jobs and count them.
+    """Yield jobs and count them.
 
     Args:
-        session: NYSE session.
-        expirations: Expirations inside the placeholder horizon.
-        datasets: Datasets to emit.
-        max_dte: Optional extra DTE cap.
-        one_minute_max_dte: Inclusive DTE bound for the near interval.
-        near_interval_s: Near bar length.
-        far_interval_s: Far bar length.
-        near_dte: VS3D near window.
-        weekly_dte: VS3D weekly window.
-        standard_dte: VS3D standard window.
-        roll_in_dte: VS3D roll-in window.
+        jobs: One session after bulk coalesce.
         tally: Running counts for the whole plan.
         keys: When set, each job key is recorded so a materialized result can
             drop rows this plan did not produce.
 
     Yields:
-        The session's jobs.
+        The same jobs.
     """
-    produced = iter_jobs(
-        (session,),
-        expirations,
-        datasets=datasets,
-        max_dte=max_dte,
-        one_minute_max_dte=one_minute_max_dte,
-        near_interval_s=near_interval_s,
-        far_interval_s=far_interval_s,
-        near_dte=near_dte,
-        weekly_dte=weekly_dte,
-        standard_dte=standard_dte,
-        roll_in_dte=roll_in_dte,
-    )
-    for job in produced:
+    for job in jobs:
         if keys is not None:
             keys.add(job.key())
         tally.add(job)
@@ -1051,7 +1057,10 @@ class _Tally:
         self._datasets[job.dataset] = self._datasets.get(job.dataset, 0) + 1
         label = "daily" if job.interval_s is None else str(job.interval_s)
         self._intervals[label] = self._intervals.get(label, 0) + 1
-        self._expirations.add(job.expiration)
+        if job.covered:
+            self._expirations.update(job.covered)
+        else:
+            self._expirations.add(job.expiration)
 
     def finish(
         self,
