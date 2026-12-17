@@ -79,8 +79,9 @@ class WorkerResult:
 def install_worker_limits(slots: AdaptiveGate, cooldown: Synchronized[float]) -> None:
     """Install the parent's request gate and 429 cooldown in a worker.
 
-    Spawned workers start with a fresh logging configuration, so this also
-    turns on ``curator.thetadata`` INFO logs in the worker process.
+    Spawned workers start with a fresh logging configuration. This turns on
+    the same stderr ``curator.thetadata`` INFO logs the parent uses. It does
+    not create a log directory or open a file.
 
     Args:
         slots: Gate created in the parent and passed through pool initargs.

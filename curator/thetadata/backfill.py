@@ -61,6 +61,7 @@ from curator.thetadata.exceptions import (
     ThetaDataNoDataError,
     ThetaDataRateLimitError,
     ThetaDataTerminalUnreachableError,
+    configure_thetadata_logging,
 )
 from curator.thetadata.identity import calendar_dte, normalize_symbol
 from curator.thetadata.jobs import DATASET_QUOTES, DATASETS_INTRADAY, SYMBOL_SPXW, PlanJob
@@ -1675,6 +1676,9 @@ async def run_backfill(
 ) -> LoadReport:
     """Plan a range and load the jobs that are not already finished.
 
+    ``curator.thetadata`` INFO logs go to stderr for this call, matching the
+    worker processes. stdout is not used for those lines.
+
     The default claims the newest unfinished session, and the shorter bar inside
     it, while the next sessions are planned ahead. ``oldest`` walks forward.
     Resume skips sessions that are already done or empty. Each session is
@@ -1733,6 +1737,7 @@ async def run_backfill(
         ThetaDataCircuitOpenError: The failure streak stopped the run. Claimed
             jobs are already marked. Unclaimed jobs stay pending.
     """
+    configure_thetadata_logging()
     chosen = parse_claim_order(order)
     _validate(strike_range, batch_size, worker_count, use_pool, writer)
     if failure_limit < 1:

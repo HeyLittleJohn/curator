@@ -1,11 +1,14 @@
-"""ThetaData errors and the daily curator log.
+"""ThetaData errors and backfill logging.
 
 This module stays free of the client and the worker pool so either side can
 import it while the other is still loading. Every message goes through
 ``sanitize_text`` so a response body cannot carry a database URL or password.
 Tracebacks written to the log are redacted the same way and keep their lines.
+
 ``configure_thetadata_logging`` sends ``curator.thetadata`` INFO records to
-that same file during a backfill.
+stderr, which is what a backfill log file and ``journalctl`` capture. Sanitized
+tracebacks stay on ``curator.thetadata.tracebacks`` and out of stderr unless
+the CLI is run with ``--debug``.
 """
 
 from __future__ import annotations
@@ -13,10 +16,12 @@ from __future__ import annotations
 import logging
 import os
 import re
+import sys
 import traceback
 from datetime import date
 from pathlib import Path
 
+_TRACEBACK_LOGGER = "curator.thetadata.tracebacks"
 _LOG_ATTACHED = False
 _LOG_FORMAT = "%(asctime)s %(levelname)s %(message)s"
 
@@ -75,7 +80,7 @@ def log_sanitized_exception(exc: BaseException) -> str:
         The sanitized traceback that was written.
     """
     text = sanitize_traceback("".join(traceback.format_exception(exc)))
-    logger = logging.getLogger("curator.thetadata")
+    logger = logging.getLogger(_TRACEBACK_LOGGER)
     _ensure_log_file(logger)
     logger.error("%s", text)
     return text
@@ -97,60 +102,85 @@ def _redact(text: str) -> str:
 
 
 def thetadata_log_path() -> Path:
-    """Return today's curator log file.
+    """Return today's curator traceback log file.
 
     Returns:
         ``~/curator/.logs/curator_YYYY-MM-DD.log``. The directory is created
-        when a handler is attached, not here.
+        when a traceback is logged, not here. Operational backfill lines go
+        to stderr instead of this file.
     """
     return Path.home() / "curator" / ".logs" / f"curator_{date.today():%Y-%m-%d}.log"
 
 
-def configure_thetadata_logging() -> None:
-    """Write ``curator.thetadata`` INFO logs to today's curator log file.
+def _flush_open_stream(handler: logging.Handler) -> None:
+    """Flush a handler whose stream is still open.
 
-    The handler is attached to ``curator.thetadata`` only. Child loggers,
-    including stage timings and the adaptive concurrency gate, propagate to
-    it. The root logger and third-party loggers are left alone, so
-    sqlalchemy, aiohttp, and urllib3 are not raised to INFO. A second call
-    in this process does not add another handler. Spawned workers do not
-    inherit this configuration and call it again from their initializer.
+    Args:
+        handler: Handler being detached. A stream closed by a test capture
+            or a finished CLI invocation is left alone.
 
     Returns:
         None.
     """
-    global _LOG_ATTACHED
+    stream = getattr(handler, "stream", None)
+    if stream is None or getattr(stream, "closed", False):
+        return
+    try:
+        handler.flush()
+    except ValueError:
+        return
+
+
+def configure_thetadata_logging() -> None:
+    """Send ``curator.thetadata`` INFO logs to stderr.
+
+    One timestamped stream handler is attached to ``curator.thetadata``.
+    Child loggers, including stage timings, the concurrency gate, and HTTP
+    retries, propagate to it and stop there, so stdout stays counts-only.
+    The root logger and third-party loggers are not changed. A second call
+    does not add another handler and does not open a file.
+
+    Spawned workers do not inherit logging configuration. Their initializer
+    calls this again; the stream is the stderr file descriptor the worker
+    inherited, so parent and workers write the same destination.
+
+    Returns:
+        None.
+    """
     logger = logging.getLogger("curator.thetadata")
-    _attach_thetadata_file(logger)
+    if _stderr_handler(logger) is None:
+        for handler in list(logger.handlers):
+            if type(handler) is logging.StreamHandler:
+                logger.removeHandler(handler)
+                _flush_open_stream(handler)
+        handler = logging.StreamHandler(sys.stderr)
+        handler.setFormatter(logging.Formatter(_LOG_FORMAT))
+        logger.addHandler(handler)
     if logger.level == logging.NOTSET or logger.level > logging.INFO:
         logger.setLevel(logging.INFO)
     logger.propagate = False
-    _LOG_ATTACHED = True
 
 
-def _attach_thetadata_file(logger: logging.Logger) -> None:
-    """Attach the daily file handler when this process does not have it yet.
+def _stderr_handler(logger: logging.Logger) -> logging.StreamHandler | None:
+    """Return the stderr handler already attached to ``logger``.
 
     Args:
         logger: The ``curator.thetadata`` logger.
 
     Returns:
-        None. The handler formats each line with a timestamp and a level.
+        The stream handler writing to ``sys.stderr``, or ``None``.
     """
-    path = thetadata_log_path()
-    if _log_file_handler(logger, path) is not None:
-        return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    handler = logging.FileHandler(path)
-    handler.setFormatter(logging.Formatter(_LOG_FORMAT))
-    logger.addHandler(handler)
+    for handler in logger.handlers:
+        if type(handler) is logging.StreamHandler and handler.stream is sys.stderr:
+            return handler
+    return None
 
 
 def _log_file_handler(logger: logging.Logger, path: Path) -> logging.FileHandler | None:
     """Return the handler already writing to ``path``.
 
     Args:
-        logger: The ``curator.thetadata`` logger.
+        logger: Logger that may already own the traceback file.
         path: Daily log file.
 
     Returns:
@@ -167,21 +197,23 @@ def _log_file_handler(logger: logging.Logger, path: Path) -> logging.FileHandler
 def _ensure_log_file(logger: logging.Logger) -> None:
     """Attach one file handler for sanitized theta tracebacks.
 
-    A backfill that already enabled INFO logs keeps that level, so a later
-    traceback does not hide stage timings. Otherwise the logger accepts
-    ERROR, which is what plan failures need. Propagation is turned off so
-    the traceback is not also written to stderr.
+    The handler is for ``curator.thetadata.tracebacks`` only. It does not
+    propagate, so the traceback stays out of stderr. Operational INFO logs
+    keep using the stderr handler on the parent logger.
 
     Args:
-        logger: The ``curator.thetadata`` logger.
+        logger: The traceback logger.
 
     Returns:
         None.
     """
     global _LOG_ATTACHED
-    if _LOG_ATTACHED:
-        return
-    _attach_thetadata_file(logger)
+    path = thetadata_log_path()
+    if _log_file_handler(logger, path) is None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handler = logging.FileHandler(path)
+        handler.setFormatter(logging.Formatter(_LOG_FORMAT))
+        logger.addHandler(handler)
     if logger.level == logging.NOTSET or logger.level > logging.ERROR:
         logger.setLevel(logging.ERROR)
     logger.propagate = False

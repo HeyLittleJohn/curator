@@ -360,7 +360,7 @@ def _run_load(
     """Run a backfill or a single day and print counts.
 
     ``curator.thetadata`` INFO logs, including stage timings and concurrency
-    changes, are written to today's curator log before the run starts.
+    changes, go to stderr before the run starts. stdout stays the count report.
 
     Args:
         start: First ``YYYY-MM-DD``.
@@ -578,6 +578,7 @@ def nightly(
     """
     import asyncio
 
+    from curator.thetadata.exceptions import configure_thetadata_logging
     from curator.thetadata.nightly import (
         SKIP_CLOSED,
         SKIP_CLOSED_MESSAGE,
@@ -589,6 +590,7 @@ def nightly(
 
     width = _strike_range_option(strike_range)
     try:
+        configure_thetadata_logging()
         lock_env = os.environ.get("THETADATA_LOCK_PATH", "").strip()
         report = asyncio.run(
             run_nightly(
