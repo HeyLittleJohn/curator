@@ -253,6 +253,17 @@ class Settings(BaseSettings):
         default=DEFAULT_BATCH_SIZE,
         description="Fact rows copied into Postgres per insert. Env: THETADATA_BATCH_SIZE.",
     )
+    # Near-dated 1-minute quotes use expiration=* with max_dte set to the
+    # farthest covered expiration, collapsing 5-6 per-expiration requests into
+    # one per session. Enabled by default; set false to stay per expiration.
+    bulk_1m_quotes: bool = Field(
+        default=True,
+        description=(
+            "Request near-dated 1-minute quotes with expiration=* and max_dte "
+            "(one request per session when more than one near-dated expiration is pending). "
+            "Default on. Env: THETADATA_BULK_1M_QUOTES."
+        ),
+    )
     # Fifteen-minute expiration=* . Off until someone benchmarks a session.
     # The terminal accepts the request at 1m and above. That does not show it
     # returns inside the read timeout. Greeks also run Black-Scholes for every
@@ -261,7 +272,7 @@ class Settings(BaseSettings):
         default=False,
         description=(
             "Request 15-minute quotes with expiration=* (one request per session). "
-            "1-minute quotes stay per expiration. Env: THETADATA_BULK_15M_QUOTES."
+            "1-minute quotes are controlled by THETADATA_BULK_1M_QUOTES. Env: THETADATA_BULK_15M_QUOTES."
         ),
     )
     bulk_15m_ohlc: bool = Field(

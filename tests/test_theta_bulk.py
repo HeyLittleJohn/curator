@@ -11,9 +11,13 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import cast
 
+import pytest
+
 from curator.thetadata.backfill import _with_strikes
+from curator.thetadata.client.endpoints import validate_chain_request
+from curator.thetadata.client.errors import ThetaDataRequestError
 from curator.thetadata.client.history_parse import ParsedEod, ParsedQuote
-from curator.thetadata.client.http import ThetaDataClient
+from curator.thetadata.client.http import ThetaDataClient, _history_params
 from curator.thetadata.client.rows import OptionRight
 from curator.thetadata.config import Settings
 from curator.thetadata.jobs import DATASET_EOD, DATASET_QUOTES, PlanJob
@@ -23,8 +27,12 @@ from curator.thetadata.progress import FAILED, MemoryProgressStore, StoredJob
 from curator.thetadata.stream_job import RequestMeter, stream_fact_batches
 
 DAY = date(2022, 5, 16)
-NEAR = date(2022, 5, 20)
+DTE_0 = date(2022, 5, 16)
+DTE_1 = date(2022, 5, 17)
 ALSO_NEAR = date(2022, 5, 18)
+DTE_3 = date(2022, 5, 19)
+NEAR = date(2022, 5, 20)
+DTE_5 = date(2022, 5, 21)
 FAR = date(2022, 6, 17)
 LATER = date(2022, 7, 15)
 
@@ -68,6 +76,7 @@ def test_fifteen_minute_bulk_is_per_dataset_and_skips_one_minute() -> None:
         DAY,
         datasets=["quotes"],
         bulk_15m={"quotes": True, "ohlc": False, "greeks_first_order": False},
+        bulk_1m_quotes=False,
     )
     assert len(near.jobs) == 2
     assert all(job.covered is None and job.interval_s == 60 for job in near.jobs)
@@ -366,6 +375,7 @@ def test_prefetched_chains_are_not_listed_again() -> None:
 
     facts = asyncio.run(_run())
     assert client.events == [("history", "*")]
+    assert client.max_dtes == [None]
     assert {(fact.contract.expiration, fact.contract.strike) for fact in facts} == {
         (NEAR, Decimal("100")),
         (FAR, Decimal("200")),
@@ -395,6 +405,7 @@ class _Chain:
         """
         self.rows = rows
         self.events: list[tuple[str, date | str]] = []
+        self.max_dtes: list[int | None] = []
 
     def cached_strikes(self, symbol: str, expiration: date) -> None:
         """Report that nothing is cached.
@@ -436,6 +447,7 @@ class _Chain:
         strike: Decimal | None = None,
         right: str | None = None,
         interval: str = "15m",
+        max_dte: int | None = None,
         response_format: str = "csv",
     ) -> AsyncIterator[ParsedQuote]:
         """Record the history expiration and yield the prepared rows.
@@ -449,6 +461,7 @@ class _Chain:
             strike: Strike filter. Unused.
             right: Right filter. Unused.
             interval: Bar size. Unused.
+            max_dte: Optional DTE cap recorded for assertions.
             response_format: Body format. Unused.
 
         Returns:
@@ -456,6 +469,7 @@ class _Chain:
         """
         del symbol, session_date, start_date, end_date, strike, right, interval, response_format
         self.events.append(("history", expiration))
+        self.max_dtes.append(max_dte)
 
         async def _rows() -> AsyncIterator[ParsedQuote]:
             for row in self.rows:
@@ -597,3 +611,274 @@ def test_stream_keeps_duplicate_rows_for_the_batch_to_collapse() -> None:
     assert client.expiration == "*"
     assert [fact.values["close"] for fact in facts] == [Decimal("1.5"), Decimal("1.7")]
     assert all(fact.contract.expiration == FAR for fact in facts)
+
+
+def test_bulk_1m_quotes_default_on_and_consolidates_near_dated_only() -> None:
+    """Near-dated 1m quotes coalesce by default; OHLC, greeks, and 15m stay separate."""
+    assert Settings.model_fields["bulk_1m_quotes"].default is True
+    expirations = [DTE_0, DTE_1, ALSO_NEAR, DTE_3, NEAR, DTE_5, FAR]
+    result = run_plan(
+        expirations,
+        DAY,
+        DAY,
+        datasets=["quotes", "ohlc", "greeks_first_order"],
+    )
+    quotes_1m = [job for job in result.jobs if job.dataset == "quotes" and job.interval_s == 60]
+    quotes_15m = [job for job in result.jobs if job.dataset == "quotes" and job.interval_s == 900]
+    ohlc_1m = [job for job in result.jobs if job.dataset == "ohlc" and job.interval_s == 60]
+    greeks_1m = [job for job in result.jobs if job.dataset == "greeks_first_order" and job.interval_s == 60]
+    assert len(quotes_1m) == 1
+    assert quotes_1m[0].expiration == DTE_5
+    assert quotes_1m[0].covered == (DTE_0, DTE_1, ALSO_NEAR, DTE_3, NEAR, DTE_5)
+    assert len(quotes_15m) == 1
+    assert quotes_15m[0].expiration == FAR
+    assert quotes_15m[0].covered is None
+    assert len(ohlc_1m) == 6
+    assert all(job.covered is None for job in ohlc_1m)
+    assert len(greeks_1m) == 6
+    assert all(job.covered is None for job in greeks_1m)
+    assert result.counts.expirations == 7
+
+
+def test_bulk_1m_quotes_single_pending_stays_per_expiration() -> None:
+    """A single near-dated 1m quote expiration keeps a per-expiration job."""
+    fresh = run_plan([NEAR, FAR], DAY, DAY, datasets=["quotes"])
+    near_fresh = [job for job in fresh.jobs if job.interval_s == 60]
+    assert len(near_fresh) == 1
+    assert near_fresh[0].expiration == NEAR
+    assert near_fresh[0].covered is None
+
+    store = MemoryProgressStore()
+    done = PlanJob(dataset=DATASET_QUOTES, trade_date=DAY, expiration=DTE_0, interval_s=60, calendar_dte=0)
+    empty = PlanJob(dataset=DATASET_QUOTES, trade_date=DAY, expiration=DTE_1, interval_s=60, calendar_dte=1)
+    pending = PlanJob(dataset=DATASET_QUOTES, trade_date=DAY, expiration=NEAR, interval_s=60, calendar_dte=4)
+    store.sync((done, empty, pending))
+    store.mark(done, "done", 10)
+    store.mark(empty, "empty", 0)
+    resumed = run_plan([DTE_0, DTE_1, NEAR], DAY, DAY, datasets=["quotes"], queue=store)
+    assert [(job.expiration, job.covered) for job in resumed.jobs] == [(NEAR, None)]
+    assert resumed.counts.skipped_done == 1
+    assert resumed.counts.skipped_empty == 1
+    rows = _stored(store, "quotes")
+    assert {(row.expiration, row.status, row.covered) for row in rows} == {
+        (DTE_0, "done", None),
+        (DTE_1, "empty", None),
+        (NEAR, "pending", None),
+    }
+
+
+def test_bulk_1m_quotes_partial_resume_coalesces_remaining_open_expirations() -> None:
+    """Done and empty single-expiration rows stay put while remaining open ones coalesce."""
+    store = MemoryProgressStore()
+    done = PlanJob(dataset=DATASET_QUOTES, trade_date=DAY, expiration=DTE_0, interval_s=60, calendar_dte=0)
+    empty = PlanJob(dataset=DATASET_QUOTES, trade_date=DAY, expiration=ALSO_NEAR, interval_s=60, calendar_dte=2)
+    open_a = PlanJob(dataset=DATASET_QUOTES, trade_date=DAY, expiration=DTE_1, interval_s=60, calendar_dte=1)
+    open_b = PlanJob(dataset=DATASET_QUOTES, trade_date=DAY, expiration=DTE_3, interval_s=60, calendar_dte=3)
+    store.sync((done, empty, open_a, open_b))
+    store.mark(done, "done", 12)
+    store.mark(empty, "empty", 0)
+    store.mark(open_b, FAILED, 0, error="read timeout")
+
+    first = run_plan([DTE_0, DTE_1, ALSO_NEAR, DTE_3], DAY, DAY, datasets=["quotes"], queue=store)
+    assert [(job.expiration, job.covered) for job in first.jobs] == [(DTE_3, (DTE_1, DTE_3))]
+    assert first.counts.skipped_done == 1
+    assert first.counts.skipped_empty == 1
+    rows = _stored(store, "quotes")
+    assert {(row.expiration, row.status, row.covered) for row in rows} == {
+        (DTE_0, "done", None),
+        (ALSO_NEAR, "empty", None),
+        (DTE_3, "pending", (DTE_1, DTE_3)),
+    }
+    _no_overlap(rows)
+
+    second = run_plan([DTE_0, DTE_1, ALSO_NEAR, DTE_3], DAY, DAY, datasets=["quotes"], queue=store)
+    assert [(job.expiration, job.covered) for job in second.jobs] == [(DTE_3, (DTE_1, DTE_3))]
+    assert second.counts.writes == 0
+
+
+def test_bulk_1m_quotes_open_bulk_beside_new_done_row_shrinks_without_overlap() -> None:
+    """A direct done row overlapping an open 1m bulk row keeps done and shrinks covered."""
+    store = MemoryProgressStore()
+    run_plan([DTE_0, DTE_1, DTE_3], DAY, DAY, datasets=["quotes"], queue=store)
+    done = PlanJob(dataset=DATASET_QUOTES, trade_date=DAY, expiration=DTE_0, interval_s=60, calendar_dte=0)
+    store.sync((done,))
+    store.mark(done, "done", 5)
+
+    resumed = run_plan([DTE_0, DTE_1, DTE_3], DAY, DAY, datasets=["quotes"], queue=store)
+    assert [(job.expiration, job.covered) for job in resumed.jobs] == [(DTE_3, (DTE_1, DTE_3))]
+    rows = _stored(store, "quotes")
+    assert {(row.expiration, row.status, row.covered) for row in rows} == {
+        (DTE_0, "done", None),
+        (DTE_3, "pending", (DTE_1, DTE_3)),
+    }
+    _no_overlap(rows)
+
+    done_one = PlanJob(dataset=DATASET_QUOTES, trade_date=DAY, expiration=DTE_1, interval_s=60, calendar_dte=1)
+    store.sync((done_one,))
+    store.mark(done_one, "done", 6)
+    final = run_plan([DTE_0, DTE_1, DTE_3], DAY, DAY, datasets=["quotes"], queue=store)
+    assert [(job.expiration, job.covered) for job in final.jobs] == [(DTE_3, None)]
+    rows = _stored(store, "quotes")
+    assert {(row.expiration, row.status, row.covered) for row in rows} == {
+        (DTE_0, "done", None),
+        (DTE_1, "done", None),
+        (DTE_3, "pending", None),
+    }
+    _no_overlap(rows)
+
+
+def test_turning_bulk_1m_quotes_off_expands_open_bulk_row() -> None:
+    """Setting bulk_1m_quotes=False splits an open 1m bulk row back per expiration."""
+    store = MemoryProgressStore()
+    first = run_plan([ALSO_NEAR, NEAR], DAY, DAY, datasets=["quotes"], queue=store, bulk_1m_quotes=True)
+    assert first.jobs[0].covered == (ALSO_NEAR, NEAR)
+    second = run_plan([ALSO_NEAR, NEAR], DAY, DAY, datasets=["quotes"], queue=store, bulk_1m_quotes=False)
+    assert [(job.expiration, job.covered) for job in second.jobs] == [(ALSO_NEAR, None), (NEAR, None)]
+    rows = _stored(store, "quotes")
+    assert {(row.expiration, row.status, row.covered) for row in rows} == {
+        (ALSO_NEAR, "pending", None),
+        (NEAR, "pending", None),
+    }
+    _no_overlap(rows)
+
+
+def test_bulk_1m_quotes_streams_with_tight_max_dte_and_filters_scope_and_strikes() -> None:
+    """Bulk 1m quote job sends expiration=* with max_dte and drops out-of-scope rows."""
+    rows = [
+        _quote(DTE_1, "100", OptionRight.CALL, "2022-05-16T09:30:00", "1.00"),
+        _quote(DTE_1, "100", OptionRight.PUT, "2022-05-16T09:30:00", "1.20"),
+        _quote(DTE_3, "200", OptionRight.CALL, "2022-05-16T09:30:00", "2.00"),
+        _quote(DTE_3, "200", OptionRight.PUT, "2022-05-16T09:30:00", "2.20"),
+        # Completed expiration between DTE_1 and DTE_3 returned by max_dte=3 must be filtered out.
+        _quote(ALSO_NEAR, "100", OptionRight.CALL, "2022-05-16T09:30:00", "5.00"),
+        _quote(ALSO_NEAR, "100", OptionRight.CALL, "2022-05-16T09:31:00", "5.50"),
+        # Farther expiration outside covered must be filtered out.
+        _quote(NEAR, "200", OptionRight.CALL, "2022-05-16T09:31:00", "6.00"),
+        # Out-of-window strike on covered expiration must be filtered out.
+        _quote(DTE_3, "100", OptionRight.CALL, "2022-05-16T09:31:00", "9.00"),
+        _quote(DTE_1, "100", OptionRight.CALL, "2022-05-16T09:31:00", "1.50"),
+        _quote(DTE_3, "200", OptionRight.CALL, "2022-05-16T09:31:00", "2.50"),
+    ]
+    client = _Chain(rows)
+    job = PlanJob(
+        dataset=DATASET_QUOTES,
+        trade_date=DAY,
+        expiration=DTE_3,
+        interval_s=60,
+        calendar_dte=3,
+        covered=(DTE_1, DTE_3),
+        listed_strikes=(Decimal("200"),),
+        listed_chains=((DTE_1, (Decimal("100"),)), (DTE_3, (Decimal("200"),))),
+    )
+
+    async def _run() -> list[PendingFact]:
+        found: list[PendingFact] = []
+        async for batch in stream_fact_batches(cast(ThetaDataClient, client), job, 0, 50, RequestMeter()):
+            found.extend(batch)
+        return found
+
+    facts = asyncio.run(_run())
+    assert client.events == [("history", "*")]
+    assert client.max_dtes == [3]
+    assert {(fact.contract.expiration, fact.contract.strike) for fact in facts} == {
+        (DTE_1, Decimal("100")),
+        (DTE_3, Decimal("200")),
+    }
+
+
+def test_single_1m_quote_omits_max_dte() -> None:
+    """A single-expiration 1m quote job keeps an explicit expiration and no max_dte."""
+    rows = [
+        _quote(NEAR, "100", OptionRight.CALL, "2022-05-16T09:30:00", "1.00"),
+        _quote(NEAR, "100", OptionRight.PUT, "2022-05-16T09:30:00", "1.20"),
+        _quote(NEAR, "100", OptionRight.CALL, "2022-05-16T09:31:00", "1.50"),
+    ]
+    client = _Chain(rows)
+    job = PlanJob(
+        dataset=DATASET_QUOTES,
+        trade_date=DAY,
+        expiration=NEAR,
+        interval_s=60,
+        calendar_dte=4,
+        listed_strikes=(Decimal("100"),),
+    )
+
+    async def _run() -> list[PendingFact]:
+        found: list[PendingFact] = []
+        async for batch in stream_fact_batches(cast(ThetaDataClient, client), job, 0, 50, RequestMeter()):
+            found.extend(batch)
+        return found
+
+    facts = asyncio.run(_run())
+    assert client.events == [("history", NEAR)]
+    assert client.max_dtes == [None]
+    assert {(fact.contract.expiration, fact.contract.strike) for fact in facts} == {(NEAR, Decimal("100"))}
+
+
+def test_history_params_and_validation_for_max_dte() -> None:
+    """max_dte is formatted as a non-negative integer query param and rejected otherwise."""
+    params = _history_params(
+        "SPXW",
+        "*",
+        session_date=DAY,
+        start_date=None,
+        end_date=None,
+        strike=None,
+        right="both",
+        interval="1m",
+        max_dte=5,
+    )
+    assert params["max_dte"] == "5"
+    validate_chain_request("option/history/quote", params)
+
+    omitted = _history_params(
+        "SPXW",
+        NEAR,
+        session_date=DAY,
+        start_date=None,
+        end_date=None,
+        strike=None,
+        right="both",
+        interval="1m",
+    )
+    assert "max_dte" not in omitted
+
+    with pytest.raises(ThetaDataRequestError):
+        _history_params(
+            "SPXW",
+            "*",
+            session_date=DAY,
+            start_date=None,
+            end_date=None,
+            strike=None,
+            right="both",
+            interval="1m",
+            max_dte=-1,
+        )
+    with pytest.raises(ThetaDataRequestError):
+        _history_params(
+            "SPXW",
+            "*",
+            session_date=DAY,
+            start_date=None,
+            end_date=None,
+            strike=None,
+            right="both",
+            interval="1m",
+            max_dte=True,
+        )
+    with pytest.raises(ThetaDataRequestError):
+        validate_chain_request(
+            "option/history/quote",
+            {"symbol": "SPXW", "expiration": "*", "date": "20220516", "interval": "1m", "max_dte": "-1"},
+        )
+    with pytest.raises(ThetaDataRequestError):
+        validate_chain_request(
+            "option/history/quote",
+            {"symbol": "SPXW", "expiration": "*", "date": "20220516", "interval": "1m", "max_dte": "abc"},
+        )
+    with pytest.raises(ThetaDataRequestError):
+        validate_chain_request(
+            "option/history/quote",
+            {"symbol": "SPXW", "expiration": "*", "date": "20220516", "interval": "1m", "max_dte": "٥"},
+        )

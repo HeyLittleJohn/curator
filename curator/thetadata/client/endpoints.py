@@ -149,6 +149,11 @@ def validate_chain_request(endpoint: str, params: Mapping[str, str]) -> None:
     path = normalize_endpoint(endpoint)
     if not path.startswith("option/history/"):
         return
+    max_dte = params.get("max_dte")
+    if max_dte is not None and not max_dte.isascii():
+        raise ThetaDataRequestError(f"max_dte must be a non-negative integer, got {max_dte!r}.")
+    if max_dte is not None and not max_dte.isdigit():
+        raise ThetaDataRequestError(f"max_dte must be a non-negative integer, got {max_dte!r}.")
     expiration = params.get("expiration", "")
     if expiration != "*":
         interval = params.get("interval")

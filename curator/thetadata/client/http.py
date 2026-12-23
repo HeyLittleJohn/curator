@@ -341,6 +341,7 @@ class ThetaDataClient:
         strike: Decimal | float | str | None = None,
         right: str | None = None,
         interval: str = "1m",
+        max_dte: int | None = None,
         response_format: ResponseFormat = "csv",
     ) -> AsyncIterator[QuoteRow | ParsedQuote]:
         """Stream NBBO quotes. The default interval is 1 minute.
@@ -354,6 +355,7 @@ class ThetaDataClient:
             strike: One strike, or omitted for every strike.
             right: ``call``, ``put``, or ``both``.
             interval: Bar size. ``expiration=*`` requires ``1m`` or greater.
+            max_dte: Optional inclusive calendar DTE cap for ``expiration=*``.
             response_format: ``csv`` or ``ndjson``.
 
         Yields:
@@ -370,6 +372,7 @@ class ThetaDataClient:
                 strike=strike,
                 right=right,
                 interval=interval,
+                max_dte=max_dte,
             ),
             QuoteRow,
             response_format,
@@ -989,6 +992,7 @@ def _history_params(
     strike: Decimal | float | str | None,
     right: str | None,
     interval: str | None,
+    max_dte: int | None = None,
 ) -> dict[str, str]:
     """Build a history query.
 
@@ -1001,6 +1005,7 @@ def _history_params(
         strike: Optional strike.
         right: Optional right.
         interval: Optional interval. ``None`` omits the parameter.
+        max_dte: Optional inclusive calendar DTE cap. ``None`` omits the parameter.
 
     Returns:
         Query parameters without ``format``.
@@ -1021,6 +1026,10 @@ def _history_params(
         params["right"] = right.lower()
     if interval is not None:
         params["interval"] = interval
+    if max_dte is not None:
+        if isinstance(max_dte, bool) or max_dte < 0:
+            raise ThetaDataRequestError(f"max_dte must be a non-negative integer, got {max_dte!r}.")
+        params["max_dte"] = str(max_dte)
     return params
 
 
