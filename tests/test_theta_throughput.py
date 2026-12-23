@@ -37,7 +37,7 @@ from curator.thetadata.limits import (
 )
 from curator.thetadata.progress import DONE, FAILED, ORDER_NEWEST, MemoryProgressStore, ProgressQueue
 from curator.thetadata.workers.load import JobOutcome
-from curator.thetadata.workers.pool import ThetaPool, install_worker_limits
+from curator.thetadata.workers.pool import ThetaPool, install_worker_limits, theta_pool_kwargs
 
 Handler = Callable[[web.Request], Awaitable[web.StreamResponse]]
 _DAY = date(2024, 1, 2)
@@ -938,6 +938,31 @@ async def _pool_ok() -> str:
     return "ok"
 
 
+async def _echo_bytes(payload: bytes) -> bytes:
+    """Return ``payload`` so a large result crosses the parent result queue.
+
+    Args:
+        payload: Bytes submitted through the worker transmit queue.
+
+    Returns:
+        The same bytes.
+    """
+    return payload
+
+
+async def _echo_strikes(strikes: tuple[str, ...], marker: bytes) -> tuple[int, bytes]:
+    """Return the strike-list length and marker from a bulk-sized task.
+
+    Args:
+        strikes: Strike tokens large enough to push the pickled task over 4 KB.
+        marker: Bytes echoed so the result is also larger than ``PIPE_BUF``.
+
+    Returns:
+        Strike count and the marker bytes.
+    """
+    return (len(strikes), marker)
+
+
 async def _pool_hold_slot() -> str:
     """Hold one request slot until the parent kills the process.
 
@@ -1032,5 +1057,38 @@ def test_shutdown_does_not_spawn_a_replacement_worker() -> None:
                 await task
             after = {process.pid for process in pool.processes}
             assert not (after - before)
+
+    asyncio.run(_run())
+
+
+def test_pool_round_trips_payloads_larger_than_pipe_buf() -> None:
+    """Tasks and results larger than PIPE_BUF survive the uvloop worker queues.
+
+    Bulk 15-minute jobs pickle strike lists for every covered expiration, and
+    those messages are well above Linux's 4,096-byte pipe atomic-write size.
+    """
+
+    async def _run() -> None:
+        """Send 16-64 KB payloads through an 8-worker production pool.
+
+        Returns:
+            None.
+        """
+        kwargs = theta_pool_kwargs(8, concurrency=4, ceiling=4)
+        async with ThetaPool(**kwargs) as pool:
+            for size in (16_384, 32_768, 65_536):
+                payload = os.urandom(size)
+                echoed = await asyncio.wait_for(pool.apply(_echo_bytes, (payload,)), timeout=10)
+                assert echoed == payload
+            strikes = tuple(f"{1000 + index / 10:.1f}" for index in range(4_000))
+            marker = os.urandom(24_576)
+            counted = await asyncio.wait_for(pool.apply(_echo_strikes, (strikes, marker)), timeout=10)
+            assert counted == (len(strikes), marker)
+            payloads = [os.urandom(48_000) for _index in range(16)]
+            results = await asyncio.wait_for(
+                asyncio.gather(*[pool.apply(_echo_bytes, (payload,)) for payload in payloads]),
+                timeout=20,
+            )
+            assert list(results) == payloads
 
     asyncio.run(_run())

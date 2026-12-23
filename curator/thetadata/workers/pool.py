@@ -47,8 +47,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Dead workers are noticed on this cadence. Queue data wakes the loop immediately.
-ALIVE_POLL_S = 0.5
+# Queue pipes stay blocking so a pickled message larger than PIPE_BUF can be
+# read in full. Polling on this cadence notices new tasks, results, and dead
+# workers without putting those descriptors into non-blocking mode.
+QUEUE_POLL_S = 0.005
 
 _PRO_ONLY_DATA_TYPES = frozenset({"trade_greeks", "greeks_all", "second_order", "third_order"})
 
@@ -182,33 +184,20 @@ class IdleFirst(Scheduler):
         self._inflight[qid] = max(0, self._inflight.get(qid, 0) - 1)
 
 
-def _queue_reader_fd(handle: Any) -> int | None:
-    """Return the read-pipe descriptor for a multiprocessing queue.
-
-    Args:
-        handle: Queue created by the pool. A queue without a pipe returns none.
-
-    Returns:
-        A file descriptor the event loop can watch, or ``None``.
-    """
-    reader = getattr(handle, "_reader", None)
-    fileno = getattr(reader, "fileno", None)
-    if not callable(fileno):
-        return None
-    try:
-        return int(fileno())
-    except OSError, ValueError:
-        return None
-
-
 def _queue_ready(handle: Any) -> bool:
     """Return whether a queue has an item without taking it.
+
+    ``multiprocessing.Queue._poll`` waits with ``select``/``poll`` and does
+    not change the pipe's blocking mode. ``loop.add_reader`` must not be
+    used on these descriptors: under uvloop it sets ``O_NONBLOCK``, and
+    ``Queue.get_nowait()`` then raises ``BlockingIOError`` or truncates a
+    message larger than ``PIPE_BUF``.
 
     Args:
         handle: Queue to inspect.
 
     Returns:
-        True when a non-blocking read would succeed.
+        True when a read would succeed.
     """
     poll = getattr(handle, "_poll", None)
     if not callable(poll):
@@ -217,11 +206,11 @@ def _queue_ready(handle: Any) -> bool:
 
 
 class ThetaPoolWorker(PoolWorker):
-    """Pool worker woken by its queue pipe instead of a timed sleep.
+    """Pool worker that polls its queue instead of watching the pipe FD.
 
     The library sleeps 5ms when idle and waits up to 50ms while a task is
-    running. This worker waits on the queue's read pipe, and on the running
-    task when one is in flight.
+    running. This worker uses the same blocking queue reads. Watching the
+    queue pipe with ``add_reader`` is unsafe under uvloop.
     """
 
     async def run(self) -> None:
@@ -236,22 +225,10 @@ class ThetaPoolWorker(PoolWorker):
         if self.init_client_session:
             await super().run()
             return
-        wake = asyncio.Event()
-        loop = asyncio.get_running_loop()
-        fd = _queue_reader_fd(self.tx)
-        if fd is not None:
-            loop.add_reader(fd, wake.set)
-        try:
-            await self._run_tasks(wake)
-        finally:
-            if fd is not None:
-                loop.remove_reader(fd)
+        await self._run_tasks()
 
-    async def _run_tasks(self, wake: asyncio.Event) -> None:
+    async def _run_tasks(self) -> None:
         """Run queued coroutines until the parent sends stop.
-
-        Args:
-            wake: Set when the transmit queue's pipe is readable.
 
         Returns:
             None.
@@ -266,12 +243,11 @@ class ThetaPoolWorker(PoolWorker):
             if not pending:
                 if not running:
                     break
-                wake.clear()
                 if _queue_ready(self.tx):
                     continue
-                await wake.wait()
+                await asyncio.sleep(QUEUE_POLL_S)
                 continue
-            done = await self._wait_progress(pending, wake, running)
+            done = await self._wait_progress(pending, running)
             completed += self._publish(pending, done)
 
     def _accept(self, pending: dict[asyncio.Future[Any], TaskID], running: bool) -> bool:
@@ -299,31 +275,25 @@ class ThetaPoolWorker(PoolWorker):
     async def _wait_progress(
         self,
         pending: dict[asyncio.Future[Any], TaskID],
-        wake: asyncio.Event,
         running: bool,
     ) -> set[asyncio.Future[Any]]:
-        """Wait until a task finishes or, when there is room, the queue wakes.
+        """Wait until a task finishes or, when there is room, the poll interval.
 
         Args:
             pending: Tasks this process is running.
-            wake: Set when the transmit queue may have another task.
             running: False when no further tasks should be accepted.
 
         Returns:
-            Futures that finished. Empty when the wake was the queue.
+            Futures that finished. Empty when the poll interval elapsed.
         """
         if not running or len(pending) >= self.concurrency:
             done, _waiting = await asyncio.wait(pending.keys(), return_when=asyncio.FIRST_COMPLETED)
             return set(done)
-        waiter = asyncio.create_task(wake.wait())
-        work = asyncio.create_task(asyncio.wait(pending.keys(), return_when=asyncio.FIRST_COMPLETED))
-        finished, rest = await asyncio.wait({waiter, work}, return_when=asyncio.FIRST_COMPLETED)
-        for task in rest:
-            task.cancel()
-        await asyncio.gather(*rest, return_exceptions=True)
-        if work not in finished:
-            return set()
-        done, _waiting = work.result()
+        done, _waiting = await asyncio.wait(
+            pending.keys(),
+            timeout=QUEUE_POLL_S,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
         return set(done)
 
     def _publish(self, pending: dict[asyncio.Future[Any], TaskID], done: set[asyncio.Future[Any]]) -> int:
@@ -420,40 +390,22 @@ class ThetaPool(Pool):
     async def loop(self) -> None:
         """Replace dead workers and collect results.
 
-        Result queues wake this loop through their read pipes. Process
-        liveness is checked on ``ALIVE_POLL_S``.
+        Result queues stay blocking and are polled on ``QUEUE_POLL_S``.
+        Watching those pipes with ``add_reader`` would put them in
+        non-blocking mode and break ``get_nowait()`` for large payloads.
+        Process liveness is checked on the same cadence.
 
         Returns:
             None. The loop ends when the pool is closed and every process is gone.
         """
-        wake = asyncio.Event()
-        loop = asyncio.get_running_loop()
-        fds: list[int] = []
-        for _qid, (_tx, rx) in self.queues.items():
-            fd = _queue_reader_fd(rx)
-            if fd is None:
+        while self.processes or self.running:
+            self._drain_results()
+            self._reap_dead()
+            if not (self.processes or self.running):
+                break
+            if any(_queue_ready(rx) for _qid, (_tx, rx) in self.queues.items()):
                 continue
-            loop.add_reader(fd, wake.set)
-            fds.append(fd)
-        try:
-            while self.processes or self.running:
-                self._drain_results()
-                self._reap_dead()
-                if not (self.processes or self.running):
-                    break
-                wake.clear()
-                self._drain_results()
-                if wake.is_set():
-                    continue
-                sleep = asyncio.create_task(asyncio.sleep(ALIVE_POLL_S))
-                poked = asyncio.create_task(wake.wait())
-                _done, pending = await asyncio.wait({sleep, poked}, return_when=asyncio.FIRST_COMPLETED)
-                for task in pending:
-                    task.cancel()
-                await asyncio.gather(*pending, return_exceptions=True)
-        finally:
-            for fd in fds:
-                loop.remove_reader(fd)
+            await asyncio.sleep(QUEUE_POLL_S)
 
     async def results(self, tids: Sequence[TaskID]) -> Sequence[Any]:
         """Wait until each task has a result.
