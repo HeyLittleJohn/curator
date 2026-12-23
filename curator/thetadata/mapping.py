@@ -7,10 +7,13 @@ row is the plan job's ``interval_s``, not a length inferred from the payload.
 
 Conflict targets are TD-2's ``CONFLICT_COLUMNS``. Contracts are keyed by
 ``(symbol, expiration, strike, right)`` and inserted before the fact rows.
+Fact upserts are ordered by that conflict key so concurrent writers lock
+overlapping rows in the same order.
 """
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from decimal import Decimal
@@ -343,6 +346,24 @@ def collapse_records(records: list[dict[str, Cell]], conflict: tuple[str, ...]) 
     return list(chosen.values())
 
 
+def order_records(records: Sequence[dict[str, Cell]], conflict: tuple[str, ...]) -> list[dict[str, Cell]]:
+    """Return fact records sorted by their conflict key.
+
+    Concurrent ``INSERT ... ON CONFLICT DO UPDATE`` batches lock rows in the
+    order they are processed. Sorting by the conflict key makes overlapping
+    writers take those locks in the same order.
+
+    Args:
+        records: Fact records that already include ``contract_id``.
+        conflict: Conflict columns, in lock order.
+
+    Returns:
+        The same records ordered by ``conflict``. Equal keys keep their
+        relative order.
+    """
+    return sorted(records, key=lambda record: tuple(record[name] for name in conflict))
+
+
 def contract_insert_sql() -> str:
     """Return the contract insert statement.
 
@@ -406,7 +427,8 @@ def fact_insert_sql(spec: FactSpec) -> str:
         spec: Fact table shape.
 
     Returns:
-        ``INSERT ... ON CONFLICT`` SQL that reads ``tmp_theta_facts``.
+        ``INSERT ... ON CONFLICT`` SQL that reads ``tmp_theta_facts`` in
+        conflict-key order.
     """
     columns = ", ".join(sql_ident(name) for name in spec.column_names)
     conflict = ", ".join(sql_ident(name) for name in spec.conflict)
@@ -416,6 +438,7 @@ def fact_insert_sql(spec: FactSpec) -> str:
 INSERT INTO theta.{spec.table} ({columns})
 SELECT {columns}
 FROM {temp}
+ORDER BY {conflict}
 ON CONFLICT ({conflict})
 DO UPDATE SET {assignments}
 """

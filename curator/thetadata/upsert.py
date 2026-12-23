@@ -39,6 +39,7 @@ from curator.thetadata.mapping import (
     contract_lookup_sql,
     fact_insert_sql,
     fact_temp_name,
+    order_records,
     sql_ident,
 )
 from curator.thetadata.migrate import MigrationError, to_sync_database_url
@@ -288,8 +289,9 @@ def write_batch(engine: Engine, job: PlanJob, facts: Sequence[PendingFact]) -> i
         collapsed = collapse_records(records, spec.conflict)
         if not collapsed:
             return 0
-        _copy_upsert(connection, spec, collapsed)
-        return len(collapsed)
+        ordered = order_records(collapsed, spec.conflict)
+        _copy_upsert(connection, spec, ordered)
+        return len(ordered)
 
 
 def _quiet_database_logs() -> None:
@@ -452,6 +454,9 @@ def _copy(cursor: psycopg.Cursor, table: str, columns: Sequence[str], rows: Sequ
 def _copy_upsert(connection: Connection, spec: FactSpec, records: Sequence[dict[str, Cell]]) -> None:
     """Copy fact records and upsert them on the conflict key.
 
+    Rows are copied in conflict-key order so concurrent upserts lock
+    overlapping keys in the same order.
+
     Args:
         connection: Open transaction.
         spec: Fact table shape.
@@ -462,7 +467,8 @@ def _copy_upsert(connection: Connection, spec: FactSpec, records: Sequence[dict[
     """
     driver = _driver(connection)
     names = spec.column_names
-    rows = [tuple(record[name] for name in names) for record in records]
+    ordered = order_records(records, spec.conflict)
+    rows = [tuple(record[name] for name in names) for record in ordered]
     temp = fact_temp_name(spec.table)
     _prepare_temp(connection, temp, spec.columns)
     with driver.cursor() as cursor:

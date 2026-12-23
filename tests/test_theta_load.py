@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 import os
 from collections.abc import Awaitable, Callable, Iterator, Sequence
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 
@@ -30,12 +30,14 @@ from curator.thetadata.jobs import (
 from curator.thetadata.limits import reset_machine_lock, reset_request_slots
 from curator.thetadata.mapping import (
     SPECS,
+    Cell,
     LoadError,
     PendingFact,
     collapse_records,
     contract_insert_sql,
     fact_insert_sql,
     map_fact,
+    order_records,
     theta_interval,
     wall_time_to_timestamptz,
 )
@@ -509,6 +511,60 @@ def test_upsert_sql_uses_the_schema_conflict_keys() -> None:
     collapsed = collapse_records([first, second], SPECS[DATASET_QUOTES].conflict)
     assert len(collapsed) == 1
     assert collapsed[0]["bid"] == Decimal("9")
+
+
+def test_fact_upserts_order_rows_by_conflict_key() -> None:
+    """Each fact table sorts COPY and INSERT rows by its conflict key."""
+    early = datetime(2024, 1, 2, 14, 30, tzinfo=timezone.utc)
+    late = datetime(2024, 1, 2, 14, 31, tzinfo=timezone.utc)
+    session = date(2024, 1, 2)
+    samples: dict[str, list[dict[str, Cell]]] = {
+        DATASET_QUOTES: [
+            {"contract_id": 2, "ts": early, "bid": Decimal("1")},
+            {"contract_id": 1, "ts": late, "bid": Decimal("2")},
+            {"contract_id": 1, "ts": early, "bid": Decimal("3")},
+        ],
+        DATASET_OHLC: [
+            {"contract_id": 9, "ts": late, "close": Decimal("1")},
+            {"contract_id": 3, "ts": early, "close": Decimal("2")},
+            {"contract_id": 3, "ts": late, "close": Decimal("3")},
+        ],
+        DATASET_GREEKS_FIRST_ORDER: [
+            {"contract_id": 4, "ts": late, "delta": Decimal("0.1")},
+            {"contract_id": 4, "ts": early, "delta": Decimal("0.2")},
+            {"contract_id": 2, "ts": late, "delta": Decimal("0.3")},
+        ],
+        DATASET_OPEN_INTEREST: [
+            {"contract_id": 8, "date": session, "open_interest": 1},
+            {"contract_id": 1, "date": session, "open_interest": 2},
+            {"contract_id": 5, "date": session, "open_interest": 3},
+        ],
+        DATASET_EOD: [
+            {"contract_id": 7, "date": session, "close": Decimal("1")},
+            {"contract_id": 2, "date": session, "close": Decimal("2")},
+            {"contract_id": 6, "date": session, "close": Decimal("3")},
+        ],
+    }
+    expected_order = {
+        DATASET_QUOTES: "ORDER BY contract_id, ts",
+        DATASET_OHLC: "ORDER BY contract_id, ts",
+        DATASET_GREEKS_FIRST_ORDER: "ORDER BY contract_id, ts",
+        DATASET_OPEN_INTEREST: 'ORDER BY contract_id, "date"',
+        DATASET_EOD: 'ORDER BY contract_id, "date"',
+    }
+    assert set(samples) == set(SPECS)
+    for dataset, records in samples.items():
+        spec = SPECS[dataset]
+        ordered = order_records(records, spec.conflict)
+        reversed_ordered = order_records(list(reversed(records)), spec.conflict)
+        keys = [tuple(record[name] for name in spec.conflict) for record in ordered]
+        assert keys == sorted(keys)
+        assert reversed_ordered == ordered
+        sql = " ".join(fact_insert_sql(spec).split())
+        assert expected_order[dataset] in sql
+        conflict = ", ".join(f'"{name}"' if name == "date" else name for name in spec.conflict)
+        assert f"ON CONFLICT ({conflict})" in sql
+        assert sql.index("ORDER BY") < sql.index("ON CONFLICT")
 
 
 def test_claim_stays_inside_the_requested_session() -> None:
