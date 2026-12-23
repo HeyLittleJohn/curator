@@ -28,9 +28,10 @@ from curator.thetadata.client.history_parse import (
 )
 from curator.thetadata.client.http import ThetaDataClient
 from curator.thetadata.client.rows import EodRow, GreeksRow, OhlcRow, OpenInterestRow, QuoteRow
+from curator.thetadata.config import INTERVAL_1M_SECONDS
 from curator.thetadata.exceptions import ThetaDataNoDataError
-from curator.thetadata.identity import normalize_symbol, parse_strike
-from curator.thetadata.jobs import DATASETS_INTRADAY, PlanJob
+from curator.thetadata.identity import calendar_dte, normalize_symbol, parse_strike
+from curator.thetadata.jobs import DATASET_QUOTES, DATASETS_INTRADAY, PlanJob
 from curator.thetadata.mapping import LoadError, PendingFact, map_fact, theta_interval
 from curator.thetadata.window import PricedRow, open_premium, select_strike_window
 
@@ -186,6 +187,25 @@ def _request_expiration(job: PlanJob) -> date | str:
     return job.expiration
 
 
+def _request_max_dte(job: PlanJob) -> int | None:
+    """Return ``max_dte`` for a bulk 1-minute quote job.
+
+    ThetaData evaluates ``max_dte`` as inclusive full calendar days, matching
+    ``calendar_dte``. Setting it to the farthest covered expiration keeps
+    ``expiration=*`` from pulling the rest of the chain.
+
+    Args:
+        job: Plan job about to be requested.
+
+    Returns:
+        Farthest covered calendar DTE for bulk 1-minute quotes, or ``None``
+        for single-expiration, 15-minute, and non-quote jobs.
+    """
+    if job.dataset != DATASET_QUOTES or not job.covered or job.interval_s != INTERVAL_1M_SECONDS:
+        return None
+    return max(calendar_dte(job.trade_date, expiration) for expiration in job.covered)
+
+
 def _history(client: ThetaDataClient, job: PlanJob) -> AsyncIterator[RowT]:
     """Open the history stream for one job.
 
@@ -206,6 +226,7 @@ def _history(client: ThetaDataClient, job: PlanJob) -> AsyncIterator[RowT]:
             session_date=job.trade_date,
             right="both",
             interval=theta_interval(_require_interval(job)),
+            max_dte=_request_max_dte(job),
         )
     if job.dataset == "ohlc":
         return client.iter_ohlc(

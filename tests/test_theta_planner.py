@@ -481,8 +481,8 @@ def test_plan_cli_prints_counts_and_refuses_without_a_request() -> None:
     assert "sessions=2" in planned.stdout
     assert "placeholders=1" in planned.stdout
     assert "clamped=1" in planned.stdout
-    assert "quotes=3" in planned.stdout
-    assert "writes=3" in planned.stdout
+    assert "quotes=2" in planned.stdout
+    assert "writes=2" in planned.stdout
     assert ISO_DATE.search(planned.stdout) is None
     assert "://" not in planned.stdout
     assert "2089" not in planned.stdout

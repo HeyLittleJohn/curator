@@ -172,7 +172,8 @@ def test_max_dte_is_an_extra_cap() -> None:
     capped = select_spxw_expirations(session, listed)
     kept = tuple(day for day in capped if (day - session).days <= 5)
     result = run_plan(listed, session, session, datasets=["quotes"], max_dte=5)
-    assert {job.expiration for job in result.jobs} == set(kept)
+    assert len(result.jobs) == 1
+    assert set(result.jobs[0].covered or (result.jobs[0].expiration,)) == set(kept)
     assert all((job.expiration - session).days <= 5 for job in result.jobs)
 
 

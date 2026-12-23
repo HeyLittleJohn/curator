@@ -9,9 +9,11 @@ Intraday datasets use a 1-minute bar when calendar DTE is 0 through 5, and a
 15-minute bar otherwise. The cutoff and both lengths are arguments. Open
 interest and EOD are daily and, when a session has more than one selected
 expiration, one ``expiration=*`` job covers that session. The progress key is
-the latest expiration, and ``covered`` lists the rest. One-minute jobs stay
-per expiration. Fifteen-minute quotes, OHLC, and greeks stay per expiration
-unless that dataset's bulk setting is on.
+the latest expiration, and ``covered`` lists the rest. Near-dated 1-minute
+quotes do the same by default (with ``max_dte`` set to the farthest covered
+expiration) unless ``THETADATA_BULK_1M_QUOTES`` is turned off. One-minute OHLC
+and greeks stay per expiration. Fifteen-minute quotes, OHLC, and greeks stay
+per expiration unless that dataset's bulk setting is on.
 
 Selection follows the VolSignals 3D windows. Calendar DTE 0 through 40 keeps
 every listed expiration. Weekly Fridays that are not the third Friday are kept
@@ -394,6 +396,7 @@ def run_plan(
     stale_after: timedelta = STALE_RUNNING_AFTER,
     materialize: bool = True,
     bulk_15m: Mapping[str, bool] | None = None,
+    bulk_1m_quotes: bool | None = None,
 ) -> PlanResult:
     """Plan jobs and queue the ones that are not already finished.
 
@@ -427,7 +430,10 @@ def run_plan(
             itself is still synced one session at a time.
         bulk_15m: Whether 900-second quotes, OHLC, and greeks use ``expiration=*``.
             ``None`` reads ``THETADATA_BULK_15M_*``. Daily EOD and open interest
-            always coalesce. One-minute jobs do not.
+            always coalesce. One-minute OHLC and greeks do not.
+        bulk_1m_quotes: Whether 60-second quotes share one ``expiration=*`` +
+            ``max_dte`` request when multiple near-dated expirations are open.
+            ``None`` reads ``THETADATA_BULK_1M_QUOTES`` (default on).
 
     Returns:
         Counts and, when requested, the pending jobs.
@@ -447,6 +453,7 @@ def run_plan(
     kept, dropped = partition_expirations(listed, plan_end=anchor, horizon_days=horizon_days)
     store = queue if queue is not None else MemoryProgressStore()
     fifteen = _bulk_15m(bulk_15m)
+    near_quotes = _bulk_1m_quotes(bulk_1m_quotes)
     reset_running = store.reset_stale(
         datetime.now(timezone.utc) - stale_after,
         start=effective_start,
@@ -473,7 +480,12 @@ def run_plan(
             )
         )
         stored = store.stored_jobs(start=session.trade_date, end=session.trade_date, datasets=selected)
-        coalesced, drops = coalesce_jobs(produced, stored, bulk_15m=fifteen)
+        coalesced, drops = coalesce_jobs(
+            produced,
+            stored,
+            bulk_15m=fifteen,
+            bulk_1m_quotes=near_quotes,
+        )
         if drops:
             store.drop_open_rows(drops)
         parts.append(store.sync(_counted(coalesced, tally=tally, keys=keys if materialize else None)))
@@ -619,6 +631,20 @@ def _bulk_15m(override: Mapping[str, bool] | None) -> Mapping[str, bool]:
         DATASET_OHLC: settings.bulk_15m_ohlc,
         DATASET_GREEKS_FIRST_ORDER: settings.bulk_15m_greeks,
     }
+
+
+def _bulk_1m_quotes(override: bool | None) -> bool:
+    """Return whether 1-minute quotes share one ``expiration=*`` request.
+
+    Args:
+        override: Caller switch. ``None`` reads settings, which default to on.
+
+    Returns:
+        True when multiple open 1-minute quote expirations coalesce.
+    """
+    if override is not None:
+        return override
+    return get_settings().bulk_1m_quotes
 
 
 def _counted(

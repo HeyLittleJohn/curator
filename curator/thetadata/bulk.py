@@ -1,10 +1,13 @@
 """Collapse per-expiration plan rows into one ``expiration=*`` request.
 
 EOD and open interest always use one request per session when more than one
-selected expiration is still unfinished. Fifteen-minute quotes, OHLC, and
-first-order greeks do the same only when that dataset's setting is on.
-One-minute jobs stay per expiration: ``expiration=*`` below one minute is
-rejected, and a one-minute chain is the large payload.
+selected expiration is still unfinished. Near-dated 1-minute quotes do the
+same by default (with ``max_dte`` set at request time to the farthest covered
+expiration) unless ``THETADATA_BULK_1M_QUOTES`` is turned off. Fifteen-minute
+quotes, OHLC, and first-order greeks do the same only when that dataset's
+setting is on. One-minute OHLC and greeks stay per expiration:
+``expiration=*`` below one minute is rejected, and a one-minute chain is the
+large payload.
 
 Progress rows stay ``(dataset, date, expiration)``. A bulk row's expiration
 is the latest covered expiration, so newest-first claim order still scans
@@ -18,7 +21,10 @@ inserted again. An open bulk row whose coverage still matches the plan is kept.
 Any other open bulk row is deleted and each expiration it listed is queued on
 its own, including expirations the current plan no longer names, so a narrower
 plan cannot drop them. A per-expiration row that is already done, empty, or
-running is not replaced by that expansion.
+running is not replaced by that expansion. For 1-minute quotes, when some
+expirations are already done, empty, or running, any remaining two or more
+open expirations still coalesce into one bulk row; a single open expiration
+stays per expiration.
 """
 
 from __future__ import annotations
@@ -26,9 +32,10 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from datetime import date
 
-from curator.thetadata.config import INTERVAL_15M_SECONDS
+from curator.thetadata.config import INTERVAL_1M_SECONDS, INTERVAL_15M_SECONDS
 from curator.thetadata.identity import calendar_dte
 from curator.thetadata.jobs import (
+    DATASET_QUOTES,
     DATASETS_DAILY,
     SYMBOL_SPXW,
     PlanJob,
@@ -47,6 +54,7 @@ def coalesce_jobs(
     stored: Sequence[StoredJob],
     *,
     bulk_15m: Mapping[str, bool],
+    bulk_1m_quotes: bool = True,
 ) -> tuple[tuple[PlanJob, ...], tuple[tuple[str, date, date], ...]]:
     """Turn eligible expiration groups into one bulk job each.
 
@@ -55,6 +63,8 @@ def coalesce_jobs(
         stored: Progress rows already stored for that session and those datasets.
         bulk_15m: Dataset name to whether 900-second jobs may use ``expiration=*``.
             Daily datasets ignore this and always coalesce.
+        bulk_1m_quotes: Whether 60-second quote jobs may share an
+            ``expiration=*`` + ``max_dte`` request.
 
     Returns:
         Jobs to sync, and progress keys to delete. Deleted keys are pending
@@ -71,7 +81,7 @@ def coalesce_jobs(
     grouped: dict[tuple[str, date, int | None], list[PlanJob]] = {}
     rest: list[PlanJob] = []
     for job in jobs:
-        if _eligible(job, bulk_15m):
+        if _eligible(job, bulk_15m, bulk_1m_quotes):
             grouped.setdefault((job.dataset, job.trade_date, job.interval_s), []).append(job)
         else:
             rest.append(job)
@@ -80,24 +90,40 @@ def coalesce_jobs(
         if len(members) < 2:
             rest.extend(members)
             continue
-        state.coalesce_group(members)
+        state.coalesce_group(members, allow_partial=_is_1m_quotes_group(members))
     for job in rest:
         state.consider(job)
     return tuple(state.out), tuple(sorted(state.drops))
 
 
-def _eligible(job: PlanJob, bulk_15m: Mapping[str, bool]) -> bool:
+def _is_1m_quotes_group(members: Sequence[PlanJob]) -> bool:
+    """Return whether a grouped batch consists of 1-minute quote jobs.
+
+    Args:
+        members: Jobs sharing dataset, session, and interval.
+
+    Returns:
+        True for 60-second ``quotes`` jobs.
+    """
+    return bool(members) and members[0].dataset == DATASET_QUOTES and members[0].interval_s == INTERVAL_1M_SECONDS
+
+
+def _eligible(job: PlanJob, bulk_15m: Mapping[str, bool], bulk_1m_quotes: bool) -> bool:
     """Return whether this job's dataset may share an ``expiration=*`` request.
 
     Args:
         job: Per-expiration plan job.
         bulk_15m: Fifteen-minute switches. Daily datasets do not consult them.
+        bulk_1m_quotes: Whether 60-second quote jobs may coalesce.
 
     Returns:
-        True for EOD, open interest, and a 900-second job whose switch is on.
+        True for EOD, open interest, a 60-second quote job when
+        ``bulk_1m_quotes`` is true, or a 900-second job whose switch is on.
     """
     if job.dataset in DATASETS_DAILY:
         return True
+    if job.dataset == DATASET_QUOTES and job.interval_s == INTERVAL_1M_SECONDS:
+        return bulk_1m_quotes
     return job.interval_s == INTERVAL_15M_SECONDS and bool(bulk_15m.get(job.dataset, False))
 
 
@@ -172,11 +198,13 @@ class _Coalesce:
         self._emitted: set[_RowKey] = set()
         self._satisfied: set[_RowKey] = set()
 
-    def coalesce_group(self, members: Sequence[PlanJob]) -> None:
+    def coalesce_group(self, members: Sequence[PlanJob], *, allow_partial: bool = False) -> None:
         """Coalesce one eligible group of at least two expirations.
 
         Args:
             members: Per-expiration jobs for one dataset, session, and interval.
+            allow_partial: When true, keep done, empty, and running rows and
+                coalesce any remaining two or more open expirations.
 
         Returns:
             None. Jobs and drops are recorded on this coalesce.
@@ -186,6 +214,9 @@ class _Coalesce:
         covered = tuple(sorted(job.expiration for job in members))
         if all(status in _OPEN for status in statuses):
             self._replace_open(members, reps, covered)
+            return
+        if allow_partial:
+            self._keep_partial_open_bulk(members, reps)
             return
         self._keep_partial(members, reps)
 
@@ -264,6 +295,37 @@ class _Coalesce:
                 covered=covered,
             )
         )
+
+    def _keep_partial_open_bulk(self, members: Sequence[PlanJob], reps: Sequence[StoredJob | None]) -> None:
+        """Keep finished or running work and coalesce the remaining open jobs.
+
+        Args:
+            members: Planned expirations.
+            reps: Stored row for each, if any.
+
+        Returns:
+            None.
+        """
+        open_members: list[PlanJob] = []
+        open_reps: list[StoredJob | None] = []
+        for job, rep in zip(members, reps, strict=True):
+            if rep is not None and rep.status in _KEPT:
+                if job.key() not in self._satisfied:
+                    self._emit_stored(rep)
+                continue
+            open_members.append(job)
+            open_reps.append(rep)
+        if len(open_members) >= 2:
+            covered = tuple(sorted(job.expiration for job in open_members))
+            self._replace_open(open_members, open_reps, covered)
+            return
+        for job, rep in zip(open_members, open_reps, strict=True):
+            if job.key() in self._satisfied:
+                continue
+            if rep is not None and rep.covered and rep.status in _REPLACEABLE:
+                self._expand_open(rep, None)
+                continue
+            self._add(job)
 
     def _keep_partial(self, members: Sequence[PlanJob], reps: Sequence[StoredJob | None]) -> None:
         """Keep finished work and expand an open bulk row that overlaps it.
